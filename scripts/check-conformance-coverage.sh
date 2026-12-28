@@ -996,7 +996,10 @@ fi
 # 151 -> 152: reactive-graph/effect_cleanup_is_optional.json (#lzeffectvoid)
 # is replayed by tests/test_reactive_graph_conformance.cpp. Set to what the
 # guard REPORTED; verified exact: 153 fails this floor.
-MIN_FIXTURES="${MIN_FIXTURES:-156}"
+#
+# 156 -> 157: collections/registers_convergence.json is replayed by
+# tests/test_registers_conformance.cpp.
+MIN_FIXTURES="${MIN_FIXTURES:-157}"
 
 # Areas lazily-cpp is expected to replay. An area belongs here once a runner
 # opens its fixtures through `spec_fixture_text`; listing an area the binding
@@ -1084,10 +1087,6 @@ KNOWN_UNCOVERED=(
   "durable-owner/inbox_outbox_deduplication.json"
   "durable-owner/ordered_replay.json"
   "durable-owner/projection_fingerprint.json"
-  # Register CRDTs (LWW / MV / PnCounter + the CellCrdt projection bit) are
-  # implemented here, but this binding has no canonical replay for the new
-  # registers corpus yet; the Registers coverage row is `~` until it does.
-  "collections/registers_convergence.json"
 # ipc — the C++ arena is an in-process host and does not implement the
 # canonical mapped 40-byte LZSH header asserted by this fixture.
 "arena_blob.json"
@@ -1255,9 +1254,12 @@ excuse_scenario() {
 # The four egress_*.json fixtures are step-shaped and declare no scenarios, so
 # they move MIN_FIXTURES above and not this floor.
 #
-# This floor is EXACT today: 174 declared, 174 replayed, confirmed by a local
-# green `make check`, and verified by watching 175 fail it.
-MIN_SCENARIOS="${MIN_SCENARIOS:-174}"
+# 174 -> 183: the nine scenarios of collections/registers_convergence.json are
+# replayed by tests/test_registers_conformance.cpp.
+#
+# This floor is EXACT today: 183 declared, 183 replayed, confirmed by a local
+# green `make check`.
+MIN_SCENARIOS="${MIN_SCENARIOS:-183}"
 
 if [[ ! -f "$manifest" ]]; then
   echo "ERROR: no conformance manifest at '$manifest' — the fixture replays did not run at all." >&2

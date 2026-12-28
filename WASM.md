@@ -94,7 +94,7 @@ so its OK can never be mistaken for a whole-matrix verdict.
 | `(root)` | 8 | — | — | not on wasm — the top-level snapshot_*/delta_* frames are replayed by the ipc and reliable-sync suites, both native-only |
 | `agent-doc` | 2 | — | — | not on wasm — agent-doc session fixtures are not a lazily library family and no binding replays them |
 | `codec` | 6 | 6 | — |  |
-| `collections` | 22 | 18 | 14 | split across both tiers |
+| `collections` | 22 | 19 | 14 | split across both tiers |
 | `coordination` | 5 | 5 | — |  |
 | `crdt-tree` | 1 | 1 | — |  |
 | `distributed` | 2 | — | — | not on wasm — resolves ShmBlobRef through transport.hpp's ShmBackend — POSIX shm_open/mmap has no wasm implementation |
@@ -123,7 +123,7 @@ so its OK can never be mistaken for a whole-matrix verdict.
 | `temporal` | 4 | 4 | — |  |
 | `view` | 4 | 4 | — |  |
 | `windowing` | 4 | 4 | — |  |
-| **total** | **169** | **101** | **53** | |
+| **total** | **169** | **102** | **53** | |
 <!-- wasm-matrix:end -->
 
 ## Known limits

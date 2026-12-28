@@ -400,45 +400,77 @@ private:
 
 // -- MV Register (multi-value) --
 
+/// Concurrent writes are all kept, and a write replaces the values it observed.
+/// The stamps of one peer must increase from write to write, as `Hlc` ensures.
 template <typename V> class MvRegister {
 public:
+  /// Replaces the values whose stamps are in `observed`. The others were
+  /// written concurrently and stay.
   void write(V value, HlcStamp stamp, const std::unordered_set<HlcStamp>& observed) {
-    bool collapses = true;
-    for (auto& s : stamps_) {
-      if (!observed.count(s)) {
-        collapses = false;
-        break;
-      }
-    }
-    if (collapses) {
-      values_.clear();
-      stamps_.clear();
-    }
+    drop_if([&](const HlcStamp& held) { return held == stamp || observed.count(held) > 0; });
     values_.push_back(std::move(value));
     stamps_.push_back(stamp);
+    see(stamp);
   }
 
-  void merge(const MvRegister<V>& other) {
+  /// A value that either side has replaced is dropped. Returns whether the
+  /// values held here changed.
+  bool merge(const MvRegister<V>& other) {
+    if (this == &other) return false;
+    bool changed =
+        drop_if([&](const HlcStamp& held) { return other.has_seen(held) && !other.holds(held); });
     for (size_t i = 0; i < other.values_.size(); ++i) {
-      bool found = false;
-      for (auto& s : stamps_) {
-        if (s == other.stamps_[i]) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        values_.push_back(other.values_[i]);
-        stamps_.push_back(other.stamps_[i]);
-      }
+      // A stamp seen here is still held or was replaced. Two entries of one
+      // peer can be new at once, so `seen_` is updated after the loop.
+      if (has_seen(other.stamps_[i])) continue;
+      values_.push_back(other.values_[i]);
+      stamps_.push_back(other.stamps_[i]);
+      changed = true;
     }
+    for (const auto& entry : other.seen_)
+      see(entry.second);
+    return changed;
   }
 
   std::vector<V> values() const { return values_; }
 
+  /// The stamps of the current values: what a write that replaces them all has
+  /// observed.
+  std::unordered_set<HlcStamp> observed_stamps() const { return {stamps_.begin(), stamps_.end()}; }
+
 private:
   std::vector<V> values_;
   std::vector<HlcStamp> stamps_;
+  // The greatest stamp per peer that this replica has held, live or replaced.
+  // It tells a value that was replaced here from one that is new.
+  std::unordered_map<PeerId, HlcStamp> seen_;
+
+  bool holds(const HlcStamp& stamp) const {
+    return std::find(stamps_.begin(), stamps_.end(), stamp) != stamps_.end();
+  }
+
+  bool has_seen(const HlcStamp& stamp) const {
+    auto it = seen_.find(stamp.peer);
+    return it != seen_.end() && it->second >= stamp;
+  }
+
+  void see(const HlcStamp& stamp) {
+    if (!has_seen(stamp)) seen_[stamp.peer] = stamp;
+  }
+
+  template <typename Drop> bool drop_if(Drop drop) {
+    std::vector<V> values;
+    std::vector<HlcStamp> stamps;
+    for (size_t i = 0; i < stamps_.size(); ++i) {
+      if (drop(stamps_[i])) continue;
+      values.push_back(std::move(values_[i]));
+      stamps.push_back(stamps_[i]);
+    }
+    const bool dropped = stamps.size() < stamps_.size();
+    values_ = std::move(values);
+    stamps_ = std::move(stamps);
+    return dropped;
+  }
 };
 
 // -- PN Counter --
@@ -461,14 +493,26 @@ public:
     return sum;
   }
 
-  void merge(const PnCounter& other) {
+  /// Per-peer maximum. Returns whether the value changed.
+  bool merge(const PnCounter& other) {
+    const int64_t before = value();
     for (auto& [k, v] : other.positive_)
       positive_[k] = std::max(positive_[k], v);
     for (auto& [k, v] : other.negative_)
       negative_[k] = std::max(negative_[k], v);
+    return value() != before;
   }
 
   PnCounter copy() const { return *this; }
+
+  /// A copy that counts under its own peer. Two replicas that count under one
+  /// peer lose tallies when they merge.
+  PnCounter fork(PeerId peer) const {
+    PnCounter out = *this;
+    out.peer_ = peer;
+    return out;
+  }
+
   PeerId peer() const { return peer_; }
 
 private:
