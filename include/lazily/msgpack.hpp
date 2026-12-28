@@ -71,6 +71,15 @@ public:
     }
   }
 
+  void u64(uint64_t v) {
+    if (v <= static_cast<uint64_t>(INT64_MAX)) {
+      i64(static_cast<int64_t>(v));
+    } else {
+      buf_.push_back(0xcf);
+      push_u64(v);
+    }
+  }
+
   void str(std::string_view s) {
     size_t n = s.size();
     if (n <= 31) {
@@ -268,6 +277,21 @@ public:
     default:
       throw std::runtime_error("msgpack: expected int");
     }
+  }
+
+  // Whether the next value is a `uint 64` above INT64_MAX, which `read_i64`
+  // refuses and `read_uint` reads.
+  bool peek_above_i64() const { return remaining() >= 2 && p_[0] == 0xcf && (p_[1] & 0x80) != 0; }
+
+  // Reads an integer from 0 to UINT64_MAX and refuses a negative one.
+  uint64_t read_uint() {
+    if (peek_above_i64()) {
+      ++p_;
+      return read_u64();
+    }
+    const int64_t v = read_i64();
+    if (v < 0) throw std::runtime_error("msgpack: expected an unsigned integer");
+    return static_cast<uint64_t>(v);
   }
 
   std::string read_str() {

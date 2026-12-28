@@ -317,7 +317,7 @@ static void test_over_range_number_is_an_ordinary_decode_error() {
     const char* why;
   };
   const Case cases[] = {
-      {R"({"node":18446744073709551615})", "an integer wider than int64_t"},
+      {R"({"node":18446744073709551616})", "an integer wider than uint64_t"},
       {R"({"node":-18446744073709551615})", "a negative integer wider than int64_t"},
       {R"({"value":1e999})", "a float outside the double range"},
   };
@@ -337,6 +337,17 @@ static void test_over_range_number_is_an_ordinary_decode_error() {
   const JsonValue ok = json_parse(R"({"node":9223372036854775807})");
   const JsonValue* node = ok.find("node");
   REQUIRE(node != nullptr && node->as_int() == INT64_MAX, "INT64_MAX must still parse exactly");
+
+  // The parser keeps an integer above INT64_MAX, because a blob checksum may use
+  // the whole u64 range. Reading it as an identifier is what refuses it.
+  const JsonValue wide = json_parse(R"({"node":18446744073709551615})");
+  bool refused = false;
+  try {
+    (void)wide.find("node")->as_int();
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  REQUIRE(refused, "an identifier wider than int64_t");
 }
 
 int main() {

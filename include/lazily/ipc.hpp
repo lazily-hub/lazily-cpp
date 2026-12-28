@@ -175,12 +175,14 @@ struct ShmBlobRef {
   int64_t len;
   int64_t generation;
   int64_t epoch;
+  // The 64 bits of the payload's checksum, which is a u64 on the wire. A checksum
+  // above 2^63 - 1 is negative here; static_cast<uint64_t>(checksum) is its value.
   int64_t checksum;
   BlobBackendKind backend = BlobBackendKind::Shm; // optional; defaults to Shm
 
+  // `checksum` is not checked: its 64 bits may be any value.
   static bool validate(const ShmBlobRef& ref, std::optional<int64_t> max_len = std::nullopt) {
-    if (ref.offset < 0 || ref.len < 0 || ref.generation < 0 || ref.epoch < 0 || ref.checksum < 0)
-      return false;
+    if (ref.offset < 0 || ref.len < 0 || ref.generation < 0 || ref.epoch < 0) return false;
     if (max_len && ref.len > *max_len) return false;
     return true;
   }

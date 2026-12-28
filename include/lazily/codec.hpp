@@ -57,6 +57,16 @@ namespace lazily {
 
 // ── Shared helpers ───────────────────────────────────────────────────────────
 
+// Written as a u64. Older versions wrote a checksum above 2^63 - 1 as a negative
+// number, and a durable outbox may still hold such a frame, so this private
+// framing reads both forms. The wire codecs refuse the negative one.
+inline void pack_blob_checksum(MsgPacker& p, int64_t checksum) {
+  p.u64(static_cast<uint64_t>(checksum));
+}
+inline int64_t unpack_blob_checksum(MsgUnpacker& u) {
+  return u.peek_above_i64() ? static_cast<int64_t>(u.read_uint()) : u.read_i64();
+}
+
 inline void pack_shm_blob_ref(MsgPacker& p, const ShmBlobRef& r) {
   p.map_header(6);
   p.str("offset");
@@ -68,7 +78,7 @@ inline void pack_shm_blob_ref(MsgPacker& p, const ShmBlobRef& r) {
   p.str("epoch");
   p.i64(r.epoch);
   p.str("checksum");
-  p.i64(r.checksum);
+  pack_blob_checksum(p, r.checksum);
   p.str("backend");
   p.str(blob_backend_kind_str(r.backend));
 }
@@ -86,7 +96,7 @@ inline ShmBlobRef unpack_shm_blob_ref(MsgUnpacker& u) {
     else if (k == "epoch")
       r.epoch = u.read_i64();
     else if (k == "checksum")
-      r.checksum = u.read_i64();
+      r.checksum = unpack_blob_checksum(u);
     else if (k == "backend")
       r.backend = blob_backend_kind_from_str(u.read_str_view());
     else
@@ -731,7 +741,7 @@ inline IpcMessage unpack_ipc_message(MsgUnpacker& u) {
 // Wire shape:
 //   WireStamp        : array(4); i64(schema); i64(wall_time); i64(logical); i64(peer)
 //   ShmBlobRef       : array(7); i64(schema); i64(offset); i64(len);
-//                          i64(generation); i64(epoch); i64(checksum); str(backend)
+//                          i64(generation); i64(epoch); u64(checksum); str(backend)
 //   NodeState        : array(3); i64(schema); i64(kind); <bin|blobref|nil>
 //   IpcValue         : array(3); i64(schema); i64(kind); <bin|blobref>
 //   NodeSnapshot     : array(5); i64(schema); i64(node); str(type_tag);
@@ -836,7 +846,7 @@ inline void pack_shm_blob_ref_positional(MsgPacker& p, const ShmBlobRef& r) {
   p.i64(r.len);
   p.i64(r.generation);
   p.i64(r.epoch);
-  p.i64(r.checksum);
+  pack_blob_checksum(p, r.checksum);
   p.str(blob_backend_kind_str(r.backend));
 }
 inline ShmBlobRef unpack_shm_blob_ref_positional(MsgUnpacker& u) {
@@ -850,7 +860,7 @@ inline ShmBlobRef unpack_shm_blob_ref_positional(MsgUnpacker& u) {
   r.len = u.read_i64();
   r.generation = u.read_i64();
   r.epoch = u.read_i64();
-  r.checksum = u.read_i64();
+  r.checksum = unpack_blob_checksum(u);
   r.backend = blob_backend_kind_from_str(u.read_str_view());
   for (uint32_t i = 7; i < n; ++i)
     u.skip();

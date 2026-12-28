@@ -23,6 +23,7 @@ bool same(const lazily::JsonValue& a, const lazily::JsonValue& b) {
   case Type::Bool:
     return a.boolean == b.boolean;
   case Type::Int:
+  case Type::UInt:
     return a.integer == b.integer;
   case Type::Double:
     return a.real == b.real;

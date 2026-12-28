@@ -4,7 +4,9 @@
 // re-encode equality: encode(decode(encode(x))) == encode(x).
 #include <lazily/lazily.hpp>
 
+#include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -715,6 +717,144 @@ TEST(queue_push_payload_spills_and_resolves_like_cellset) {
   assert(std::get<IpcMessageDelta>(decode_msgpack(encode_msgpack(m))).value == d);
   assert(std::get<IpcMessageDelta>(decode(encode(m))).value == d);
   assert(std::get<IpcMessageDelta>(decode(encode_positional(m))).value == d);
+}
+
+// The checksum of a descriptor is a u64 on the wire, and `ShmBlobRef::checksum`
+// holds its 64 bits in an int64_t. Half of all checksums have the top bit set.
+
+static const uint64_t kChecksums[] = {
+    0, 1, INT64_MAX, uint64_t{1} << 63, 13098019626228322701u, UINT64_MAX,
+};
+
+// A Delta that carries one descriptor, with the checksum given as JSON text, as
+// another binding writes it.
+static std::string checksum_frame(const std::string& checksum) {
+  return R"({"Delta":{"base_epoch":8,"epoch":9,"ops":[{"SlotValue":{"node":7,"payload":)"
+         R"({"SharedBlob":{"offset":40,"len":17,"generation":2,"epoch":5,"checksum":)" +
+         checksum + "}}}}]}}";
+}
+
+static IpcMessage checksum_message(uint64_t checksum) {
+  Delta delta;
+  delta.base_epoch = 8;
+  delta.epoch = 9;
+  delta.ops.push_back(
+      DeltaOpSlotValue{7, IpcValueSharedBlob{{40, 17, 2, 5, static_cast<int64_t>(checksum)}}});
+  return IpcMessageDelta{std::move(delta)};
+}
+
+static uint64_t checksum_of(const IpcMessage& message) {
+  const Delta& delta = std::get<IpcMessageDelta>(message).value;
+  const auto& op = std::get<DeltaOpSlotValue>(delta.ops.at(0));
+  return static_cast<uint64_t>(std::get<IpcValueSharedBlob>(op.payload).blob.checksum);
+}
+
+// The nine bytes of a MessagePack integer with an eight-byte body.
+static std::vector<uint8_t> wide_int(uint8_t tag, uint64_t bits) {
+  std::vector<uint8_t> out{tag};
+  for (int shift = 56; shift >= 0; shift -= 8)
+    out.push_back(static_cast<uint8_t>(bits >> shift));
+  return out;
+}
+
+// Replaces the one occurrence of `from`, and returns false when there is none.
+static bool replace_bytes(std::vector<uint8_t>& frame, const std::vector<uint8_t>& from,
+                          const std::vector<uint8_t>& to) {
+  const auto at = std::search(frame.begin(), frame.end(), from.begin(), from.end());
+  if (at == frame.end()) return false;
+  std::copy(to.begin(), to.end(), at);
+  return true;
+}
+
+TEST(blob_checksum_covers_the_u64_range_in_json) {
+  for (const uint64_t checksum : kChecksums) {
+    const std::string wire = checksum_frame(std::to_string(checksum));
+    assert(encode_json(checksum_message(checksum)) == wire);
+    assert(checksum_of(decode_json(wire)) == checksum);
+  }
+}
+
+TEST(blob_checksum_covers_the_u64_range_in_every_msgpack_form) {
+  for (const uint64_t checksum : kChecksums) {
+    const IpcMessage message = checksum_message(checksum);
+    for (const auto& frame :
+         {encode_msgpack(message), encode(message), encode_positional(message)}) {
+      if (checksum > UINT32_MAX) {
+        // `uint 64`, never the signed `int 64`.
+        const auto want = wide_int(0xcf, checksum);
+        assert(std::search(frame.begin(), frame.end(), want.begin(), want.end()) != frame.end());
+      }
+    }
+    assert(checksum_of(decode_msgpack(encode_msgpack(message))) == checksum);
+    assert(checksum_of(decode(encode(message))) == checksum);
+    assert(checksum_of(decode(encode_positional(message))) == checksum);
+  }
+}
+
+TEST(blob_checksum_outside_u64_is_refused) {
+  for (const char* checksum : {"-1", "-9223372036854775808", "18446744073709551616", "1.5"})
+    assert(throws_runtime_error([&] { (void)decode_json(checksum_frame(checksum)); }));
+
+  auto frame = encode_msgpack(checksum_message(13098019626228322701u));
+  assert(replace_bytes(frame, wide_int(0xcf, 13098019626228322701u),
+                       wide_int(0xd3, 13098019626228322701u)));
+  assert(throws_runtime_error([&] { (void)decode_msgpack(frame); }));
+
+  // The other fields hold no more than 2^63 - 1, and refuse a larger value.
+  for (const char* field : {R"("offset":40)", R"("len":17)", R"("generation":2)", R"("epoch":5)"}) {
+    std::string wire = checksum_frame("1");
+    const std::string from(field);
+    const size_t at = wire.find(from);
+    assert(at != std::string::npos);
+    wire.replace(at, from.size(), from.substr(0, from.find(':') + 1) + "13098019626228322701");
+    assert(throws_runtime_error([&] { (void)decode_json(wire); }));
+  }
+}
+
+TEST(msgpack_read_uint_refuses_a_negative_integer) {
+  const std::vector<uint8_t> five{0x05};
+  assert(MsgUnpacker(five).read_uint() == 5);
+  const std::vector<uint8_t> minus_one{0xff};
+  assert(throws_runtime_error([&] { (void)MsgUnpacker(minus_one).read_uint(); }));
+}
+
+// `StoredOutbox` keeps private frames on disk. Older versions wrote the upper
+// half of the range there as a negative `int 64`.
+TEST(blob_checksum_of_an_older_private_frame_still_reads) {
+  const uint64_t checksum = 13098019626228322701u;
+  const IpcMessage message = checksum_message(checksum);
+  for (auto frame : {encode(message), encode_positional(message)}) {
+    assert(replace_bytes(frame, wide_int(0xcf, checksum), wide_int(0xd3, checksum)));
+    assert(checksum_of(decode(frame)) == checksum);
+  }
+}
+
+TEST(blob_descriptor_with_a_high_checksum_is_valid_and_resolves) {
+  InProcessBackend backend;
+  ShmBlobRef ref{};
+  std::vector<uint8_t> payload;
+  for (int byte = 0; byte < 256 && ref.checksum >= 0; ++byte) {
+    payload = {static_cast<uint8_t>(byte)};
+    ref = backend.write(payload);
+  }
+  assert(ref.checksum < 0);
+  assert(ShmBlobRef::validate(ref));
+  assert(ShmBlobRef::validate(ref, ref.len));
+  assert(!ShmBlobRef::validate(ref, ref.len - 1));
+  ShmBlobRef negative = ref;
+  negative.epoch = -1;
+  assert(!ShmBlobRef::validate(negative));
+
+  Delta delta;
+  delta.ops.push_back(DeltaOpSlotValue{7, IpcValueSharedBlob{ref}});
+  const IpcMessage message = IpcMessageDelta{std::move(delta)};
+  for (const auto& read :
+       {decode_json(encode_json(message)), decode_msgpack(encode_msgpack(message)),
+        decode(encode(message)), decode(encode_positional(message))}) {
+    const auto& op = std::get<DeltaOpSlotValue>(std::get<IpcMessageDelta>(read).value.ops.at(0));
+    const BlobView view = resolve(op.payload, backend);
+    assert(view && std::vector<uint8_t>(view.data, view.data + view.size) == payload);
+  }
 }
 
 int main() {

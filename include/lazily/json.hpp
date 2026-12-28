@@ -42,11 +42,13 @@ using JsonObject = std::vector<std::pair<std::string, JsonValue>>;
 using JsonArray = std::vector<JsonValue>;
 
 struct JsonValue {
-  enum class Type { Null, Bool, Int, Double, String, Array, Object };
+  // `UInt` is an integer above INT64_MAX. Every other integer is an `Int`, so a
+  // number has one form only.
+  enum class Type { Null, Bool, Int, Double, String, Array, Object, UInt };
 
   Type type = Type::Null;
   bool boolean = false;
-  int64_t integer = 0;
+  int64_t integer = 0; // for a `UInt`, the bits of the uint64_t
   double real = 0;
   std::string string;
   JsonArray array;
@@ -127,6 +129,11 @@ struct JsonValue {
     j.integer = v;
     return j;
   }
+  static JsonValue of_uint(uint64_t v) {
+    JsonValue j = of_int(static_cast<int64_t>(v));
+    if (v > static_cast<uint64_t>(INT64_MAX)) j.type = Type::UInt;
+    return j;
+  }
   static JsonValue of_double(double v) {
     JsonValue j;
     j.type = Type::Double;
@@ -157,7 +164,7 @@ struct JsonValue {
 
   bool is_null() const { return type == Type::Null; }
   bool is_bool() const { return type == Type::Bool; }
-  bool is_number() const { return type == Type::Int || type == Type::Double; }
+  bool is_number() const { return type == Type::Int || type == Type::UInt || type == Type::Double; }
   bool is_string() const { return type == Type::String; }
   bool is_array() const { return type == Type::Array; }
   bool is_object() const { return type == Type::Object; }
@@ -183,11 +190,19 @@ struct JsonValue {
   int64_t as_int() const {
     if (type == Type::Int) return integer;
     if (type == Type::Double) return static_cast<int64_t>(real);
+    if (type == Type::UInt)
+      throw std::runtime_error("json: number is outside the range of a signed 64-bit integer");
     throw std::runtime_error("json: expected a number");
+  }
+  uint64_t as_uint() const {
+    if (type == Type::UInt || (type == Type::Int && integer >= 0))
+      return static_cast<uint64_t>(integer);
+    throw std::runtime_error("json: expected an unsigned 64-bit integer");
   }
   double as_double() const {
     if (type == Type::Double) return real;
     if (type == Type::Int) return static_cast<double>(integer);
+    if (type == Type::UInt) return static_cast<double>(static_cast<uint64_t>(integer));
     throw std::runtime_error("json: expected a number");
   }
   bool as_bool() const {
@@ -293,6 +308,9 @@ inline void json_write_to(std::string& out, const JsonValue& root) {
       break;
     case JsonValue::Type::Int:
       out += std::to_string(value->integer);
+      break;
+    case JsonValue::Type::UInt:
+      out += std::to_string(static_cast<uint64_t>(value->integer));
       break;
     case JsonValue::Type::Double:
       json_write_double(out, value->real);
@@ -578,10 +596,13 @@ private:
     }
     if (pos_ == start) fail("expected a value");
     const std::string token(src_.substr(start, pos_ - start));
-    // An integer wider than `int64_t` — a `NodeId` in the top half of the u64
-    // wire range, say — MUST be refused, never rounded or truncated
-    // (protocol.md § NodeId / PeerId, `#lzspecdecoderbound`). `std::stoll`
-    // already refuses it, but by throwing `std::out_of_range`, which derives
+    // An integer above INT64_MAX is kept as a `UInt`, for the one wire field that
+    // uses the whole u64 range (`ShmBlobRef.checksum`). `as_int` refuses it, so
+    // a `NodeId` in the top half of the range is still never rounded or
+    // truncated (protocol.md § NodeId / PeerId, `#lzspecdecoderbound`).
+    //
+    // An integer outside both ranges is refused here. `std::stoll` and
+    // `std::stoull` do that by throwing `std::out_of_range`, which derives
     // from `std::logic_error` and NOT from the `std::runtime_error` this parser
     // raises for every other malformed frame. A caller guarding decode with
     // `catch (const std::runtime_error&)` — the documented error type — missed
@@ -608,6 +629,12 @@ private:
         const double value = std::stod(token, &consumed);
         if (consumed != token.size()) fail(("`" + token + "` is not a number").c_str());
         return JsonValue::of_double(value);
+      }
+      // `std::stoull` negates a token with a minus sign instead of refusing it.
+      if (token[0] != '-') {
+        const unsigned long long value = std::stoull(token, &consumed);
+        if (consumed != token.size()) fail(("`" + token + "` is not a number").c_str());
+        return JsonValue::of_uint(static_cast<uint64_t>(value));
       }
       const long long value = std::stoll(token, &consumed);
       if (consumed != token.size()) fail(("`" + token + "` is not a number").c_str());

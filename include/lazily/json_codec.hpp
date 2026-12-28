@@ -116,7 +116,7 @@ inline JsonValue json_from_shm_blob_ref(const ShmBlobRef& ref) {
   out.set("len", JsonValue::of_int(ref.len));
   out.set("generation", JsonValue::of_int(ref.generation));
   out.set("epoch", JsonValue::of_int(ref.epoch));
-  out.set("checksum", JsonValue::of_int(ref.checksum));
+  out.set("checksum", JsonValue::of_uint(static_cast<uint64_t>(ref.checksum)));
   // Omitted when default, so a descriptor written before the backend
   // discriminator existed round-trips byte-identically (§ zero-copy transport).
   if (ref.backend != BlobBackendKind::Shm)
@@ -131,7 +131,7 @@ inline ShmBlobRef json_to_shm_blob_ref(const JsonValue& value) {
   ref.len = json_required(value, "len").as_int();
   ref.generation = json_required(value, "generation").as_int();
   ref.epoch = json_required(value, "epoch").as_int();
-  ref.checksum = json_required(value, "checksum").as_int();
+  ref.checksum = static_cast<int64_t>(json_required(value, "checksum").as_uint());
   const JsonValue* backend = value.find("backend");
   ref.backend = (backend == nullptr || backend->is_null())
                     ? BlobBackendKind::Shm

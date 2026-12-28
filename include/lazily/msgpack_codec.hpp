@@ -72,6 +72,9 @@ inline void msgpack_pack_json(MsgPacker& packer, const JsonValue& root) {
     case JsonValue::Type::Int:
       packer.i64(value->integer);
       break;
+    case JsonValue::Type::UInt:
+      packer.u64(static_cast<uint64_t>(value->integer));
+      break;
     case JsonValue::Type::Double:
       // No `IpcMessage` field is floating point (§ IpcMessage: every field is an
       // integer, string, or byte sequence). Refusing here keeps a future
@@ -120,6 +123,7 @@ inline JsonValue msgpack_unpack_head(MsgUnpacker& unpacker, uint32_t& count) {
   case MsgUnpacker::Kind::Bool:
     return JsonValue::of_bool(unpacker.read_bool());
   case MsgUnpacker::Kind::Int:
+    if (unpacker.peek_above_i64()) return JsonValue::of_uint(unpacker.read_uint());
     return JsonValue::of_int(unpacker.read_i64());
   case MsgUnpacker::Kind::Str:
     return JsonValue::of_string(unpacker.read_str());
