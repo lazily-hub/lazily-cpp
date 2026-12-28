@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <queue>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -218,26 +219,21 @@ public:
     auto it = nodes_.find(node_id);
     if (it == nodes_.end() || !it->second.is_leaf || !it->second.text) return;
 
+    const std::string text = it->second.text->text();
+    if (at_byte > text.size() || delete_bytes > text.size() - at_byte)
+      throw std::out_of_range("edit_leaf: offset past the end of the leaf");
+    const size_t at = byte_to_char(text, at_byte);
+    const size_t end = byte_to_char(text, at_byte + delete_bytes);
+
     // Re-own the leaf's TextCrdt under local peer
     it->second.text = std::make_shared<TextCrdt>(it->second.text->fork(peer_));
-
-    // The per-leaf TextCrdt is BYTE-indexed (one element per byte), so the
-    // UTF-8 byte offset is the direct index — converting it to a codepoint index
-    // split multibyte characters (`héllo` at byte 3 landed inside `é`).
-    // For ASCII this is identical to the old byte_to_char path. #lzcellkernel
-    size_t byte_pos = at_byte;
-    for (size_t i = 0; i < delete_bytes && byte_pos < it->second.text->visible_len();) {
-      it->second.text->del(byte_pos);
-      ++i;
-    }
-    if (!insert.empty()) {
-      it->second.text->insert_str(byte_pos, insert);
-    }
+    for (size_t i = at; i < end; ++i)
+      it->second.text->del(at);
+    it->second.text->insert_str(at, insert);
 
     auto prev = it->second.text_head;
     auto stamp = next_id();
     it->second.text_head = stamp;
-    auto vv = it->second.text->version_vector();
     auto delta = it->second.text->delta_since({});
     record(TreeOp{stamp, TreeOpLeafEdit{node_id, prev, delta}});
   }
@@ -263,8 +259,9 @@ public:
     auto new_id = stamp;
     auto parent = it->second.parent.value_or(kTreeRoot);
 
-    // Re-seed head
-    it->second.text = std::make_shared<TextCrdt>(peer_);
+    // Re-seed head under the peer that created the node, as apply_op does:
+    // replicas must hold the same element ids.
+    it->second.text = std::make_shared<TextCrdt>(node_id.peer);
     it->second.text->insert_str(0, head);
     auto prev = it->second.text_head;
     it->second.text_head = stamp;
@@ -295,7 +292,7 @@ public:
     if (!lit->second.is_leaf || !rit->second.is_leaf) return;
 
     std::string merged = lit->second.text->text() + rit->second.text->text();
-    lit->second.text = std::make_shared<TextCrdt>(peer_);
+    lit->second.text = std::make_shared<TextCrdt>(left_id.peer);
     lit->second.text->insert_str(0, merged);
 
     auto prev_left = lit->second.text_head;
@@ -304,7 +301,7 @@ public:
     lit->second.text_head = stamp;
 
     // Tombstone right node
-    rit->second.tomb = next_id();
+    rit->second.tomb = stamp;
 
     record(TreeOp{stamp, TreeOpMergeLeaves{left_id, right_id, prev_left, prev_right}});
   }
@@ -567,9 +564,10 @@ private:
 
   static size_t byte_to_char(const std::string& s, size_t byte_offset) {
     size_t char_count = 0;
-    for (size_t i = 0; i < byte_offset && i < s.size(); ++i) {
-      if ((s[i] & 0xC0) != 0x80) ++char_count;
-    }
+    size_t at = 0;
+    for (; at < byte_offset && at < s.size(); ++char_count)
+      at += utf8_char_size(s, at);
+    if (at != byte_offset) throw std::out_of_range("offset not on a character boundary");
     return char_count;
   }
 
@@ -667,21 +665,18 @@ private:
       if (lit != nodes_.end() && rit != nodes_.end() && lit->second.is_leaf &&
           rit->second.is_leaf) {
         std::string merged = lit->second.text->text() + rit->second.text->text();
-        lit->second.text = std::make_shared<TextCrdt>(peer_);
+        lit->second.text = std::make_shared<TextCrdt>(k.left.peer);
         lit->second.text->insert_str(0, merged);
         lit->second.text_head = op.id;
-        rit->second.tomb = op.id;
+        if (!rit->second.tomb || op.id < *rit->second.tomb) rit->second.tomb = op.id;
       }
     }
   }
 
   static size_t char_to_byte(const std::string& s, size_t char_offset) {
     size_t byte_pos = 0;
-    size_t char_count = 0;
-    while (byte_pos < s.size() && char_count < char_offset) {
-      if ((s[byte_pos] & 0xC0) != 0x80) ++char_count;
-      ++byte_pos;
-    }
+    for (; byte_pos < s.size() && char_offset > 0; --char_offset)
+      byte_pos += utf8_char_size(s, byte_pos);
     return byte_pos;
   }
 };

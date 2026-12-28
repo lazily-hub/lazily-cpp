@@ -63,6 +63,18 @@ struct TextElem {
 
 inline const OpId kTextRootKey = {0, 0};
 
+/// The size in bytes of the UTF-8 character at `at`. A byte that starts no
+/// complete character counts as one, so that no input is lost.
+inline size_t utf8_char_size(const std::string& s, size_t at) {
+  const auto lead = static_cast<unsigned char>(s[at]);
+  const size_t size = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+  if (at + size > s.size()) return 1;
+  for (size_t i = 1; i < size; ++i) {
+    if ((static_cast<unsigned char>(s[at + i]) & 0xC0) != 0x80) return 1;
+  }
+  return size;
+}
+
 class TextCrdt {
 public:
   using Value = std::string;
@@ -73,13 +85,7 @@ public:
 
   static TextCrdt from_str(PeerId peer, const std::string& s) {
     TextCrdt crdt(peer);
-    for (size_t i = 0; i < s.size();) {
-      int64_t next = static_cast<int64_t>(i);
-      char c = s[i];
-      std::string ch(1, c);
-      crdt.insert_str(crdt.visible_len(), ch);
-      ++i;
-    }
+    crdt.insert_str(0, s);
     return crdt;
   }
 
@@ -100,9 +106,13 @@ public:
     visible_order_.insert(visible_order_.begin() + pos, id);
   }
 
+  // One element per code point, like every other binding: element ids are part
+  // of the replicated state. `index` counts elements.
   void insert_str(size_t index, const std::string& s) {
-    for (size_t i = 0; i < s.size(); ++i) {
-      insert(index + i, std::string(1, s[i]));
+    for (size_t at = 0; at < s.size(); ++index) {
+      const size_t size = utf8_char_size(s, at);
+      insert(index, s.substr(at, size));
+      at += size;
     }
   }
 
