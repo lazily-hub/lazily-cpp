@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -102,11 +103,21 @@ public:
     bool in_effect = false;
 
     void populate(Context& context, const JsonValue& doc);
-    Value eval_expr(const JsonValue& expr, Compute* cx, bool in_effect_now);
-    Value eval_arg(const JsonValue& value, Compute* cx, bool in_effect_now);
-    Value eval_call(const JsonArray& args, Compute* cx, bool in_effect_now);
-    void exec(const JsonValue& effect, JsonValue& trace);
-    void walk(JsonValue& out, const std::string& id) const;
+    // An operation that waits for the value of one of its arguments.
+    struct Pending {
+      std::string op; // the expression op, or the name of the call
+      const JsonValue* args;
+      size_t size;
+      size_t next = 0; // index of the next argument
+      Value left;
+      int64_t sum = 0;
+      std::string text;
+    };
+    Value eval(const JsonValue& root, Compute* cx, bool in_effect_now);
+    std::optional<Pending> eval_start(const JsonValue& value, Compute* cx, bool in_effect_now,
+                                      Value& result);
+    static bool eval_accept(Pending& pending, Value& value);
+    void exec(const JsonValue& root, JsonValue& trace);
   };
 
   explicit View(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -197,101 +208,98 @@ inline int64_t utf8_len(const std::string& text) {
   return count;
 }
 
-inline void validate_arg(const JsonValue& value,
-                         const std::unordered_map<std::string, View::Value>& signals,
-                         bool in_effect);
-inline void validate_expr(const JsonValue& expr,
-                          const std::unordered_map<std::string, View::Value>& signals,
-                          bool in_effect);
-inline void validate_effect(const JsonValue& effect,
-                            const std::unordered_map<std::string, View::Value>& signals,
-                            bool has_chart);
+// Pushes the items from `first` on, so that the earliest comes off first.
+inline void push_reversed(std::vector<const JsonValue*>& stack, const JsonArray& items,
+                          size_t first = 0) {
+  for (size_t i = items.size(); i > first; --i)
+    stack.push_back(&items[i - 1]);
+}
 
-inline void validate_call(const JsonArray& args,
-                          const std::unordered_map<std::string, View::Value>& signals,
-                          bool in_effect) {
+// Validates a call apart from its arguments.
+inline void validate_call(const JsonArray& args, bool in_effect) {
   if (args.empty() || !args[0].is_string()) reject("call takes a name");
   const std::string& name = args[0].string;
   if (!one_of(name, {"event", "not", "add", "len"})) reject("unknown call " + name);
   const size_t rest = args.size() - 1;
-  if (name == "event") {
-    if (rest != 0 || !in_effect) reject("event is illegal outside an effect");
-    return;
-  }
+  if (name == "event" && (rest != 0 || !in_effect)) reject("event is illegal outside an effect");
   if (name == "not" && rest != 1) reject("not takes one boolean");
   if (name == "add" && rest < 2) reject("add takes two or more integers");
   if (name == "len" && rest != 1) reject("len takes one string");
-  for (size_t i = 1; i < args.size(); ++i)
-    validate_arg(args[i], signals, in_effect);
 }
 
-inline void validate_expr(const JsonValue& expr,
-                          const std::unordered_map<std::string, View::Value>& signals,
-                          bool in_effect) {
-  allow(expr, {"op", "args"});
-  const std::string op = as_string(need(expr, "op"), "op");
-  if (!one_of(op, {"lit", "ref", "call", "if", "eq", "concat", "trim"}))
-    reject("unknown expression op " + op);
-  if (!need(expr, "args").is_array()) reject("expression args must be an array");
-  const auto& args = expr.find("args")->array;
-  if (op == "lit") {
-    if (args.size() != 1) reject("lit takes one literal");
-    (void)literal(args[0]);
-    return;
-  }
-  if (op == "ref") {
-    if (args.size() != 1 || !args[0].is_string()) reject("ref takes one signal id");
-    if (!signals.count(args[0].string)) reject("unknown signal " + args[0].string);
-    return;
-  }
-  if (op == "call") return validate_call(args, signals, in_effect);
-  if (op == "if" && args.size() != 3) reject("if takes three arguments");
-  if (op == "eq" && args.size() != 2) reject("eq takes two arguments");
-  if (op == "trim" && args.size() != 1) reject("trim takes one value");
-  for (const auto& arg : args)
-    validate_arg(arg, signals, in_effect);
-}
-
-inline void validate_arg(const JsonValue& value,
+// Validates an expression or a literal in document order. Explicit stacks here
+// and below: a document nests as deep as its author likes.
+inline void validate_arg(const JsonValue& root,
                          const std::unordered_map<std::string, View::Value>& signals,
                          bool in_effect) {
-  if (value.is_object()) return validate_expr(value, signals, in_effect);
-  (void)literal(value);
+  std::vector<const JsonValue*> stack{&root};
+  while (!stack.empty()) {
+    const JsonValue& expr = *stack.back();
+    stack.pop_back();
+    if (!expr.is_object()) {
+      (void)literal(expr);
+      continue;
+    }
+    allow(expr, {"op", "args"});
+    const std::string op = as_string(need(expr, "op"), "op");
+    if (!one_of(op, {"lit", "ref", "call", "if", "eq", "concat", "trim"}))
+      reject("unknown expression op " + op);
+    if (!need(expr, "args").is_array()) reject("expression args must be an array");
+    const auto& args = expr.find("args")->array;
+    if (op == "lit") {
+      if (args.size() != 1) reject("lit takes one literal");
+      (void)literal(args[0]);
+      continue;
+    }
+    if (op == "ref") {
+      if (args.size() != 1 || !args[0].is_string()) reject("ref takes one signal id");
+      if (!signals.count(args[0].string)) reject("unknown signal " + args[0].string);
+      continue;
+    }
+    if (op == "call") validate_call(args, in_effect);
+    if (op == "if" && args.size() != 3) reject("if takes three arguments");
+    if (op == "eq" && args.size() != 2) reject("eq takes two arguments");
+    if (op == "trim" && args.size() != 1) reject("trim takes one value");
+    push_reversed(stack, args, op == "call" ? 1 : 0);
+  }
 }
 
-inline void validate_effect(const JsonValue& effect,
+inline void validate_effect(const JsonValue& root,
                             const std::unordered_map<std::string, View::Value>& signals,
                             bool has_chart) {
-  allow(effect, {"op", "args"});
-  const std::string op = as_string(need(effect, "op"), "op");
-  if (!one_of(op, {"set", "batch", "send"})) reject("unknown effect op " + op);
-  if (!need(effect, "args").is_array()) reject("effect args must be an array");
-  const auto& args = effect.find("args")->array;
-  if (op == "set") {
-    if (args.size() != 2 || !args[0].is_string()) reject("set takes a signal id and a value");
-    if (!signals.count(args[0].string)) reject("unknown signal " + args[0].string);
-    return validate_arg(args[1], signals, true);
+  std::vector<const JsonValue*> stack{&root};
+  while (!stack.empty()) {
+    const JsonValue& effect = *stack.back();
+    stack.pop_back();
+    allow(effect, {"op", "args"});
+    const std::string op = as_string(need(effect, "op"), "op");
+    if (!one_of(op, {"set", "batch", "send"})) reject("unknown effect op " + op);
+    if (!need(effect, "args").is_array()) reject("effect args must be an array");
+    const auto& args = effect.find("args")->array;
+    if (op == "set") {
+      if (args.size() != 2 || !args[0].is_string()) reject("set takes a signal id and a value");
+      if (!signals.count(args[0].string)) reject("unknown signal " + args[0].string);
+      validate_arg(args[1], signals, true);
+    } else if (op == "send") {
+      if (!has_chart) reject("send requires a chart");
+      if ((args.size() != 1 && args.size() != 2) || !args[0].is_string())
+        reject("send takes an event name and an optional payload");
+      if (args.size() == 2) validate_arg(args[1], signals, true);
+    } else {
+      if (args.empty()) reject("batch takes one or more effects");
+      push_reversed(stack, args);
+    }
   }
-  if (op == "send") {
-    if (!has_chart) reject("send requires a chart");
-    if ((args.size() != 1 && args.size() != 2) || !args[0].is_string())
-      reject("send takes an event name and an optional payload");
-    if (args.size() == 2) return validate_arg(args[1], signals, true);
-    return;
-  }
-  if (args.empty()) reject("batch takes one or more effects");
-  for (const auto& nested : args)
-    validate_effect(nested, signals, has_chart);
 }
 
 inline std::vector<std::string> children_of(const std::string& id, const JsonValue& raw) {
   if (!raw.is_array()) reject("node " + id + " children must be an array");
   std::vector<std::string> out;
+  std::unordered_set<std::string> seen;
   for (const auto& child : raw.array) {
     if (!child.is_string() || child.string.empty())
       reject("node " + id + " children must be non-empty strings");
-    for (const auto& prev : out)
-      if (prev == child.string) reject("node " + id + " repeats child " + child.string);
+    if (!seen.insert(child.string).second) reject("node " + id + " repeats child " + child.string);
     out.push_back(child.string);
   }
   return out;
@@ -319,21 +327,32 @@ inline std::optional<std::string> layout_of(const std::string& id, const JsonVal
 
 inline void check_tree(const std::unordered_map<std::string, View::Node>& nodes,
                        const std::string& root) {
-  std::unordered_map<std::string, int> state;
-  const auto walk = [&](auto&& self, const std::string& id) -> void {
-    const int mark = state[id];
+  std::unordered_map<std::string, int> state; // 1 while open, 2 when done
+  struct Visit {
+    const std::string* id;
+    const std::vector<std::string>* children;
+    size_t next; // index of the next child
+  };
+  std::vector<Visit> path;
+  const auto enter = [&](const std::string& id) {
+    int& mark = state[id];
     if (mark == 1) reject("children cycle at " + id);
     if (mark == 2) reject("node " + id + " has more than one parent");
-    state[id] = 1;
+    mark = 1;
     const auto found = nodes.find(id);
     if (found == nodes.end()) reject("children name unknown node " + id);
-    for (const auto& child : found->second.children) {
-      if (!nodes.count(child)) reject("children name unknown node " + child);
-      self(self, child);
-    }
-    state[id] = 2;
+    path.push_back({&found->first, &found->second.children, 0});
   };
-  walk(walk, root);
+  enter(root);
+  while (!path.empty()) {
+    Visit& top = path.back();
+    if (top.next == top.children->size()) {
+      state[*top.id] = 2;
+      path.pop_back();
+      continue;
+    }
+    enter((*top.children)[top.next++]);
+  }
   if (state.size() != nodes.size()) reject("a node is not reachable from root");
 }
 
@@ -467,7 +486,7 @@ inline void View::Impl::populate(Context& context, const JsonValue& doc) {
       else if (!text && raw.is_bool())
         expr = lit_expr(raw);
       else if (raw.is_object()) {
-        validate_expr(raw, initials, false);
+        validate_arg(raw, initials, false);
         expr = raw;
       } else {
         reject(std::string(field) + " must be a literal or an expression");
@@ -491,12 +510,12 @@ inline void View::Impl::populate(Context& context, const JsonValue& doc) {
   for (const auto& kv : initials)
     signals.emplace(kv.first, context.source(kv.second));
   for (const auto& doc_expr : expr_docs)
-    (void)eval_expr(doc_expr.expr, nullptr, false);
+    (void)eval(doc_expr.expr, nullptr, false);
   auto self = shared_from_this();
   for (const auto& doc_expr : expr_docs) {
     JsonValue expr = doc_expr.expr;
     exprs.emplace(doc_expr.key, context.computed<Value>([self, expr](Compute& cv) {
-      return self->eval_expr(expr, &cv, false);
+      return self->eval(expr, &cv, false);
     }));
   }
   if (has_chart) chart.emplace(context, build_chart(*doc.find("chart")));
@@ -511,143 +530,170 @@ inline void View::Impl::populate(Context& context, const JsonValue& doc) {
   });
 }
 
-inline View::Value View::Impl::eval_arg(const JsonValue& value, Compute* cx, bool in_effect_now) {
-  if (value.is_object()) return eval_expr(value, cx, in_effect_now);
-  return view_detail::literal(value);
-}
-
-inline View::Value View::Impl::eval_call(const JsonArray& args, Compute* cx, bool in_effect_now) {
-  using namespace view_detail;
-  if (args.empty() || !args[0].is_string()) reject("call takes a name");
-  const std::string& name = args[0].string;
-  if (name == "event") {
-    if (args.size() != 1) reject("event takes no arguments");
-    if (!in_effect_now) reject("event is illegal outside an effect");
-    return payload;
-  }
-  if (name == "not") {
-    if (args.size() != 2) reject("not takes one boolean");
-    const Value value = eval_arg(args[1], cx, in_effect_now);
-    if (value.kind != Value::Kind::Bool) reject("not expects a boolean");
-    return Value::boolean(!value.b);
-  }
-  if (name == "add") {
-    if (args.size() < 3) reject("add takes two or more integers");
-    int64_t sum = 0;
-    for (size_t i = 1; i < args.size(); ++i) {
-      const Value value = eval_arg(args[i], cx, in_effect_now);
-      if (value.kind != Value::Kind::Int) reject("add expects integers");
-      if ((value.n > 0 && sum > INT64_MAX - value.n) || (value.n < 0 && sum < INT64_MIN - value.n))
-        reject("add overflow");
-      sum += value.n;
+// Evaluates an expression or a literal. The operations that wait for an argument
+// are on a stack.
+inline View::Value View::Impl::eval(const JsonValue& root, Compute* cx, bool in_effect_now) {
+  std::vector<Pending> waiting;
+  const JsonValue* value = &root;
+  for (;;) {
+    Value result;
+    if (auto pending = eval_start(*value, cx, in_effect_now, result)) {
+      waiting.push_back(std::move(*pending));
+      value = &waiting.back().args[waiting.back().next++];
+      continue;
     }
-    return Value::integer(sum);
+    for (;;) {
+      if (waiting.empty()) return result;
+      Pending& top = waiting.back();
+      if (!eval_accept(top, result)) {
+        value = &top.args[top.next++];
+        break;
+      }
+      const bool is_if = top.op == "if";
+      const JsonValue* branch = is_if ? &top.args[result.b ? 1 : 2] : nullptr;
+      waiting.pop_back();
+      if (is_if) {
+        // The chosen branch takes the place of the `if`.
+        value = branch;
+        break;
+      }
+    }
   }
-  if (name == "len") {
-    if (args.size() != 2) reject("len takes one string");
-    const Value value = eval_arg(args[1], cx, in_effect_now);
-    if (value.kind != Value::Kind::Str) reject("len expects a string");
-    return Value::integer(utf8_len(value.s));
-  }
-  reject("unknown call " + name);
-  return {};
 }
 
-inline View::Value View::Impl::eval_expr(const JsonValue& expr, Compute* cx, bool in_effect_now) {
+// Sets `result` for a literal or an operation without arguments to evaluate.
+// Otherwise returns the operation, which has at least one.
+inline std::optional<View::Impl::Pending>
+View::Impl::eval_start(const JsonValue& expr, Compute* cx, bool in_effect_now, Value& result) {
   using namespace view_detail;
+  if (!expr.is_object()) {
+    result = literal(expr);
+    return std::nullopt;
+  }
   allow(expr, {"op", "args"});
   const std::string op = as_string(need(expr, "op"), "op");
   if (!need(expr, "args").is_array()) reject("expression args must be an array");
   const auto& args = expr.find("args")->array;
+  const auto pending = [](const std::string& name, const JsonValue* first, size_t size) {
+    Pending out;
+    out.op = name;
+    out.args = first;
+    out.size = size;
+    return out;
+  };
   if (op == "lit") {
     if (args.size() != 1) reject("lit takes one literal");
-    return literal(args[0]);
+    result = literal(args[0]);
+    return std::nullopt;
   }
   if (op == "ref") {
     if (args.size() != 1 || !args[0].is_string()) reject("ref takes one signal id");
     const auto found = signals.find(args[0].string);
     if (found == signals.end()) reject("unknown signal " + args[0].string);
-    return cx == nullptr ? ctx->get(found->second) : cx->get(found->second);
+    result = cx == nullptr ? ctx->get(found->second) : cx->get(found->second);
+    return std::nullopt;
   }
-  if (op == "call") return eval_call(args, cx, in_effect_now);
-  if (op == "if") {
-    if (args.size() != 3) reject("if takes three arguments");
-    const Value cond = eval_arg(args[0], cx, in_effect_now);
-    if (cond.kind != Value::Kind::Bool) reject("if condition must be a boolean");
-    return eval_arg(cond.b ? args[1] : args[2], cx, in_effect_now);
+  if (op == "call") {
+    if (args.empty() || !args[0].is_string()) reject("call takes a name");
+    const std::string& name = args[0].string;
+    if (name == "event") {
+      if (args.size() != 1) reject("event takes no arguments");
+      if (!in_effect_now) reject("event is illegal outside an effect");
+      result = payload;
+      return std::nullopt;
+    }
+    if (!one_of(name, {"not", "add", "len"})) reject("unknown call " + name);
+    if (name == "not" && args.size() != 2) reject("not takes one boolean");
+    if (name == "add" && args.size() < 3) reject("add takes two or more integers");
+    if (name == "len" && args.size() != 2) reject("len takes one string");
+    return pending(name, args.data() + 1, args.size() - 1);
   }
-  if (op == "eq") {
-    if (args.size() != 2) reject("eq takes two arguments");
-    const Value left = eval_arg(args[0], cx, in_effect_now);
-    const Value right = eval_arg(args[1], cx, in_effect_now);
-    return Value::boolean(left == right);
+  if (!one_of(op, {"if", "eq", "concat", "trim"})) reject("unknown expression op " + op);
+  if (op == "if" && args.size() != 3) reject("if takes three arguments");
+  if (op == "eq" && args.size() != 2) reject("eq takes two arguments");
+  if (op == "trim" && args.size() != 1) reject("trim takes one value");
+  if (args.empty()) {
+    result = Value::str("");
+    return std::nullopt;
   }
-  if (op == "concat") {
-    std::string out;
-    for (const auto& arg : args)
-      out += stringify(eval_arg(arg, cx, in_effect_now));
-    return Value::str(std::move(out));
-  }
-  if (op == "trim") {
-    if (args.size() != 1) reject("trim takes one value");
-    return Value::str(trim_copy(stringify(eval_arg(args[0], cx, in_effect_now))));
-  }
-  reject("unknown expression op " + op);
-  return {};
+  return pending(op, args.data(), args.size());
 }
 
-inline void View::Impl::exec(const JsonValue& effect, JsonValue& trace) {
+// Takes the value of the latest argument. When no more arguments are needed,
+// returns true and replaces it with the result; for `if` that is the condition.
+inline bool View::Impl::eval_accept(Pending& pending, Value& value) {
   using namespace view_detail;
-  const std::string op = as_string(need(effect, "op"), "op");
-  if (!need(effect, "args").is_array()) reject("effect args must be an array");
-  const auto& args = effect.find("args")->array;
-  if (op == "set") {
-    if (args.size() != 2 || !args[0].is_string()) reject("set takes a signal id and a value");
-    const auto found = signals.find(args[0].string);
-    if (found == signals.end()) reject("unknown signal " + args[0].string);
-    const Value value = eval_arg(args[1], nullptr, true);
-    ctx->set(found->second, value);
-    JsonValue record = JsonValue::empty_object();
-    record.set("op", JsonValue::of_string("set"));
-    record.set("signal", JsonValue::of_string(args[0].string));
-    record.set("value", value.json());
-    trace.push(std::move(record));
-    return;
+  const std::string& op = pending.op;
+  const bool last = pending.next == pending.size;
+  if (op == "if") {
+    if (value.kind != Value::Kind::Bool) reject("if condition must be a boolean");
+  } else if (op == "eq") {
+    if (!last) {
+      pending.left = std::move(value);
+      return false;
+    }
+    value = Value::boolean(pending.left == value);
+  } else if (op == "concat") {
+    pending.text += stringify(value);
+    if (!last) return false;
+    value = Value::str(std::move(pending.text));
+  } else if (op == "trim") {
+    value = Value::str(trim_copy(stringify(value)));
+  } else if (op == "not") {
+    if (value.kind != Value::Kind::Bool) reject("not expects a boolean");
+    value = Value::boolean(!value.b);
+  } else if (op == "add") {
+    if (value.kind != Value::Kind::Int) reject("add expects integers");
+    int64_t& sum = pending.sum;
+    if ((value.n > 0 && sum > INT64_MAX - value.n) || (value.n < 0 && sum < INT64_MIN - value.n))
+      reject("add overflow");
+    sum += value.n;
+    if (!last) return false;
+    value = Value::integer(sum);
+  } else {
+    if (value.kind != Value::Kind::Str) reject("len expects a string");
+    value = Value::integer(utf8_len(value.s));
   }
-  if (op == "send") {
-    if (!chart) reject("send requires a chart");
-    if ((args.size() != 1 && args.size() != 2) || !args[0].is_string())
-      reject("send takes an event name and an optional payload");
-    JsonValue record = JsonValue::empty_object();
-    record.set("op", JsonValue::of_string("send"));
-    record.set("event", JsonValue::of_string(args[0].string));
-    if (args.size() == 2) record.set("payload", eval_arg(args[1], nullptr, true).json());
-    chart->send(*ctx, args[0].string, {});
-    trace.push(std::move(record));
-    return;
-  }
-  if (op == "batch") {
-    if (args.empty()) reject("batch takes one or more effects");
-    for (const auto& nested : args)
-      exec(nested, trace);
-    return;
-  }
-  reject("unknown effect op " + op);
+  return true;
 }
 
-inline void View::Impl::walk(JsonValue& out, const std::string& id) const {
-  const Node& node = nodes.at(id);
-  JsonValue kids = JsonValue::empty_array();
-  for (const auto& child : node.children)
-    kids.push(JsonValue::of_string(child));
-  JsonValue row = JsonValue::empty_object();
-  row.set("id", JsonValue::of_string(id));
-  row.set("role", JsonValue::of_string(node.role));
-  row.set("children", std::move(kids));
-  row.set("flow", node.flow ? JsonValue::of_string(*node.flow) : JsonValue::null());
-  out.push(std::move(row));
-  for (const auto& child : node.children)
-    walk(out, child);
+inline void View::Impl::exec(const JsonValue& root_effect, JsonValue& trace) {
+  using namespace view_detail;
+  std::vector<const JsonValue*> stack{&root_effect};
+  while (!stack.empty()) {
+    const JsonValue& effect = *stack.back();
+    stack.pop_back();
+    const std::string op = as_string(need(effect, "op"), "op");
+    if (!need(effect, "args").is_array()) reject("effect args must be an array");
+    const auto& args = effect.find("args")->array;
+    if (op == "set") {
+      if (args.size() != 2 || !args[0].is_string()) reject("set takes a signal id and a value");
+      const auto found = signals.find(args[0].string);
+      if (found == signals.end()) reject("unknown signal " + args[0].string);
+      const Value value = eval(args[1], nullptr, true);
+      ctx->set(found->second, value);
+      JsonValue record = JsonValue::empty_object();
+      record.set("op", JsonValue::of_string("set"));
+      record.set("signal", JsonValue::of_string(args[0].string));
+      record.set("value", value.json());
+      trace.push(std::move(record));
+    } else if (op == "send") {
+      if (!chart) reject("send requires a chart");
+      if ((args.size() != 1 && args.size() != 2) || !args[0].is_string())
+        reject("send takes an event name and an optional payload");
+      JsonValue record = JsonValue::empty_object();
+      record.set("op", JsonValue::of_string("send"));
+      record.set("event", JsonValue::of_string(args[0].string));
+      if (args.size() == 2) record.set("payload", eval(args[1], nullptr, true).json());
+      chart->send(*ctx, args[0].string, {});
+      trace.push(std::move(record));
+    } else if (op == "batch") {
+      if (args.empty()) reject("batch takes one or more effects");
+      push_reversed(stack, args);
+    } else {
+      reject("unknown effect op " + op);
+    }
+  }
 }
 
 inline View View::install(Context& ctx, const JsonValue& doc) {
@@ -672,7 +718,23 @@ inline JsonValue View::expressions_json() const {
 
 inline JsonValue View::layout_json() const {
   JsonValue out = JsonValue::empty_array();
-  impl_->walk(out, impl_->root);
+  std::vector<const std::string*> stack{&impl_->root};
+  while (!stack.empty()) {
+    const std::string& id = *stack.back();
+    stack.pop_back();
+    const Node& node = impl_->nodes.at(id);
+    JsonValue kids = JsonValue::empty_array();
+    for (const auto& child : node.children)
+      kids.push(JsonValue::of_string(child));
+    JsonValue row = JsonValue::empty_object();
+    row.set("id", JsonValue::of_string(id));
+    row.set("role", JsonValue::of_string(node.role));
+    row.set("children", std::move(kids));
+    row.set("flow", node.flow ? JsonValue::of_string(*node.flow) : JsonValue::null());
+    out.push(std::move(row));
+    for (size_t i = node.children.size(); i > 0; --i)
+      stack.push_back(&node.children[i - 1]);
+  }
   return out;
 }
 

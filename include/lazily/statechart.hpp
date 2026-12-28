@@ -99,6 +99,32 @@ struct ChartDef {
     return false;
   }
 
+  // The states of `config` that lie strictly below `anc`. Climbs through each
+  // state once, however deep the chart is.
+  Config proper_descendants(const Config& config, const std::string& anc) const {
+    Config out;
+    std::unordered_map<std::string, bool> below{{anc, false}};
+    std::vector<const std::string*> climbed;
+    for (auto& state : config) {
+      climbed.clear();
+      bool is_below = false;
+      for (const std::string* cur = &state; cur != nullptr;) {
+        auto known = below.find(*cur);
+        if (known != below.end()) {
+          is_below = known->second || *cur == anc;
+          break;
+        }
+        climbed.push_back(cur);
+        auto it = states.find(*cur);
+        cur = it != states.end() && it->second.parent ? &*it->second.parent : nullptr;
+      }
+      for (const std::string* id : climbed)
+        below[*id] = is_below;
+      if (below[state]) out.insert(state);
+    }
+    return out;
+  }
+
   size_t get_depth(const std::string& id) const {
     auto it = depth.find(id);
     return it != depth.end() ? it->second : 0;
@@ -253,18 +279,63 @@ private:
       });
     }
     std::unordered_map<std::string, size_t> depth;
-    compute_depth(states, *root, 0, depth);
+    depth[*root] = 0;
+    std::vector<std::string> open{*root};
+    while (!open.empty()) {
+      const std::string id = std::move(open.back());
+      open.pop_back();
+      auto kids = children.find(id);
+      if (kids == children.end()) continue;
+      for (const auto& child : kids->second) {
+        depth[child] = depth[id] + 1;
+        open.push_back(child);
+      }
+    }
+    // A cycle of `parent` states never reaches the root, and one of `initial`
+    // states never reaches a leaf.
+    if (depth.size() != states.size() || has_entry_cycle(states, children)) return std::nullopt;
     return ChartDef{std::move(states), std::move(children), std::move(order), std::move(depth),
                     std::move(*root)};
   }
 
-  static void compute_depth(const std::unordered_map<std::string, StateDef>& states,
-                            const std::string& id, size_t current,
-                            std::unordered_map<std::string, size_t>& out) {
-    out[id] = current;
-    for (auto& [cid, def] : states) {
-      if (def.parent && *def.parent == id) compute_depth(states, cid, current + 1, out);
+  // Whether the default entry of some state leads back to that state.
+  static bool
+  has_entry_cycle(const std::unordered_map<std::string, StateDef>& states,
+                  const std::unordered_map<std::string, std::vector<std::string>>& children) {
+    struct Entry {
+      const std::string* id;
+      size_t next; // index of the next state it enters
+    };
+    auto target = [&](const Entry& at) -> const std::string* {
+      const StateDef& def = states.at(*at.id);
+      if (def.kind == Kind::Compound) return def.initial && at.next == 0 ? &*def.initial : nullptr;
+      if (def.kind != Kind::Parallel) return nullptr;
+      auto regions = children.find(*at.id);
+      if (regions == children.end() || at.next == regions->second.size()) return nullptr;
+      return &regions->second[at.next];
+    };
+    std::unordered_map<std::string, bool> finished; // false while its descent is open
+    std::vector<Entry> path;
+    for (const auto& [start, _] : states) {
+      if (finished.count(start)) continue;
+      finished[start] = false;
+      path.push_back({&start, 0});
+      while (!path.empty()) {
+        const std::string* entered = target(path.back());
+        if (entered == nullptr) {
+          finished[*path.back().id] = true;
+          path.pop_back();
+          continue;
+        }
+        ++path.back().next;
+        auto [seen, is_new] = finished.emplace(*entered, false);
+        if (is_new)
+          path.push_back({entered, 0});
+        else if (!seen->second)
+          return true;
+      }
     }
+    return false;
   }
 };
 
@@ -288,25 +359,27 @@ inline bool guard_passes(const Transition& t, const std::unordered_map<std::stri
   return it != guards.end() ? it->second : false;
 }
 
-inline void enter_subtree(const ChartDef& def, const std::string& state, Config& enter,
+// An explicit stack: a chart nests as deep as its document. The descent ends
+// because `ChartBuilder` refuses a cycle of `initial` states.
+inline void enter_subtree(const ChartDef& def, const std::string& start, Config& enter,
                           std::vector<std::string>& actions) {
-  enter.insert(state);
-  auto it = def.states.find(state);
-  if (it != def.states.end()) {
-    for (auto& a : it->second.entry)
-      actions.push_back(a);
-  }
-  Kind k = def.kind(state);
-  if (is_leaf_kind(k) || is_history_kind(k)) return;
-  if (k == Kind::Compound) {
-    if (it != def.states.end() && it->second.initial) {
-      enter_subtree(def, *it->second.initial, enter, actions);
+  std::vector<std::string> stack{start};
+  while (!stack.empty()) {
+    const std::string state = std::move(stack.back());
+    stack.pop_back();
+    enter.insert(state);
+    auto it = def.states.find(state);
+    if (it != def.states.end()) {
+      for (auto& a : it->second.entry)
+        actions.push_back(a);
     }
-  } else if (k == Kind::Parallel) {
-    auto cit = def.children.find(state);
-    if (cit != def.children.end()) {
-      for (auto& region : cit->second)
-        enter_subtree(def, region, enter, actions);
+    const Kind k = def.kind(state);
+    if (k == Kind::Compound) {
+      if (it != def.states.end() && it->second.initial) stack.push_back(*it->second.initial);
+    } else if (k == Kind::Parallel) {
+      auto cit = def.children.find(state);
+      if (cit != def.children.end())
+        stack.insert(stack.end(), cit->second.rbegin(), cit->second.rend());
     }
   }
 }
@@ -349,11 +422,7 @@ inline void record_region(const ChartDef& def, const std::string& region,
       }
     }
   } else if (k == Kind::HistoryDeep) {
-    std::set<std::string> set;
-    for (auto& s : config) {
-      if (def.is_proper_descendant(s, region)) set.insert(s);
-    }
-    history[hist_child] = std::move(set);
+    history[hist_child] = def.proper_descendants(config, region);
   }
 }
 
@@ -397,10 +466,7 @@ inline std::pair<Config, Config> compute_exit_enter(const ChartDef& def, const H
       transition.internal && (target == source || def.is_proper_descendant(target, source));
   std::string lca = internal ? source : def.lca(leaf, target);
 
-  Config exit_set;
-  for (auto& s : config) {
-    if (def.is_proper_descendant(s, lca)) exit_set.insert(s);
-  }
+  Config exit_set = def.proper_descendants(config, lca);
 
   Config enter;
   Kind tk = def.kind(target);

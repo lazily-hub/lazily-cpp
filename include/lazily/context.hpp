@@ -1396,57 +1396,76 @@ private:
     // dependents. The dependency-refresh walk, the cycle guard, and the
     // dirty-flag clear are therefore all unnecessary on this path. This is
     // the hot path for cached slot reads.
-    {
-      auto* slot = get_slot_node(id);
-      if (slot && slot->value && !slot->dirty && !slot->force_recompute) return false;
-    }
+    if (is_clean(id)) return false;
 
-    if (!enter_refresh(id)) return false;
-    struct RefreshGuard {
-      ContextImpl* ctx;
-      SlotId id;
-      ~RefreshGuard() {
-        if (auto* slot = ctx->get_slot_node(id)) slot->in_progress = false;
+    // Dependencies first, depth first. An explicit stack, because a chain of
+    // computeds is as long as the data it was built from.
+    RefreshWalk walk{this, {}};
+    if (!walk.enter(id)) return false;
+    for (;;) {
+      auto& top = walk.frames.back();
+      if (top.next < top.dependencies.size()) {
+        const SlotId dep_id = top.dependencies[top.next++];
+        if (is_slot_node(dep_id) && !is_clean(dep_id)) (void)walk.enter(dep_id);
+        continue;
       }
-    } guard{this, id};
 
-    // Read-only snapshot: copy the ids, not the EdgeSet, so a wide dependency
-    // list does not rebuild a hash index nobody queries (#lzspecedgeindex).
-    EdgeVec dependencies;
-    {
-      auto* slot = get_slot_node(id);
-      if (!slot) return false;
-      for (SlotId dep : slot->dependencies)
-        dependencies.push_back(dep);
+      bool changed = false;
+      const SlotId current = top.id;
+      if (auto* slot = get_slot_node(current)) {
+        if (!slot->value || slot->force_recompute || top.dependency_changed)
+          changed = recompute_slot_now(current);
+        else
+          clear_slot_dirty_flags(current);
+      }
+      walk.leave();
+      if (walk.frames.empty()) return changed;
+      if (changed) walk.frames.back().dependency_changed = true;
     }
-
-    bool dependency_changed = false;
-    for (auto dep_id : dependencies) {
-      if (is_slot_node(dep_id) && refresh_slot(dep_id)) dependency_changed = true;
-    }
-
-    bool needs_recompute;
-    {
-      auto* slot = get_slot_node(id);
-      if (!slot) return false;
-      needs_recompute = !slot->value || slot->force_recompute || dependency_changed;
-    }
-
-    if (!needs_recompute) {
-      clear_slot_dirty_flags(id);
-      return false;
-    }
-
-    return recompute_slot_now(id);
   }
 
-  bool enter_refresh(SlotId id) {
+  bool is_clean(SlotId id) {
     auto* slot = get_slot_node(id);
-    if (!slot) return false;
-    assert(!slot->in_progress && "lazily: circular dependency detected");
-    slot->in_progress = true;
-    return true;
+    return slot && slot->value && !slot->dirty && !slot->force_recompute;
   }
+
+  struct RefreshFrame {
+    SlotId id;
+    // Read-only snapshot: the ids, not the EdgeSet, so a wide dependency list
+    // does not rebuild a hash index nobody queries (#lzspecedgeindex).
+    EdgeVec dependencies;
+    size_t next = 0; // index of the next dependency
+    bool dependency_changed = false;
+  };
+
+  // The slots whose refresh is in progress. Leaves them all when a compute
+  // function throws.
+  struct RefreshWalk {
+    ContextImpl* ctx;
+    SmallVec<RefreshFrame, 2> frames;
+
+    ~RefreshWalk() {
+      while (!frames.empty())
+        leave();
+    }
+    bool enter(SlotId id) {
+      auto* slot = ctx->get_slot_node(id);
+      if (!slot) return false;
+      assert(!slot->in_progress && "lazily: circular dependency detected");
+      if (slot->in_progress) return false;
+      slot->in_progress = true;
+      RefreshFrame frame;
+      frame.id = id;
+      for (SlotId dep : slot->dependencies)
+        frame.dependencies.push_back(dep);
+      frames.push_back(std::move(frame));
+      return true;
+    }
+    void leave() {
+      if (auto* slot = ctx->get_slot_node(frames.back().id)) slot->in_progress = false;
+      frames.pop_back();
+    }
+  };
 
   bool is_slot_node(SlotId id) {
     auto* node = get_node(id);
@@ -1863,6 +1882,12 @@ public:
   void dispose_effect(const Effect& h) const { ctx_->dispose_effect(h); }
 
 private:
+  template <typename, typename> friend class SemTree;
+
+  /// Register an edge from `dep` to a node other than the recomputing one, for a
+  /// SemTree that computes its nodes in a loop.
+  void track_for(SlotId node, SlotId dep) const { ctx_->register_dependency(dep, node); }
+
   /// Register a dependency edge `dep -> node_`, unless the recomputing node was
   /// disposed mid-recompute (its generation moved), in which case an edge would
   /// misattribute to whatever inherited the id.
