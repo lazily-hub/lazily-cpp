@@ -452,7 +452,7 @@ static void drive_encoding_fixture(const std::string& name) {
 // this binding's bytes and asserted here.
 //
 // This binding's layout is `tag + decimal(len(body)) + ':' + body`
-// (replay_detail::frame). Its string tag IS `s`, so the corpus's rows do fire
+// (replay_detail::Encoder). Its string tag IS `s`, so the corpus's rows do fire
 // here — but only against one of the two ways the length prefix can go. The
 // prefix is TWO things, a decimal count and the `:` that terminates it, and
 // removing them separately needs different colliding content:
@@ -477,7 +477,7 @@ static void drive_encoding_fixture(const std::string& name) {
 // able to see why. The inequality is asserted FIRST in each group so a
 // length-dropping mutation reddens on the claim rather than on the pin.
 //
-// Three cold mutations of replay_detail::frame, each run from `make clean`:
+// Three cold mutations of the frame in replay_detail::Encoder, each run from `make clean`:
 //
 //   frame -> tag + body                     corpus step 8 (["a","sbc"] vs
 //                                           ["as","bc"]) reddens. Step 7, the

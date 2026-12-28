@@ -59,6 +59,7 @@ inline int run_depth_tests(int argc, char** argv,
   for (const auto& [name, test] : tests) {
     test();
     std::printf("PASS %s\n", name);
+    std::fflush(stdout);
   }
   return 0;
 }

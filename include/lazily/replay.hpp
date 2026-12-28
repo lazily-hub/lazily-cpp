@@ -77,13 +77,16 @@
 // obligations above are observed under wasm the same way they are natively.
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -171,6 +174,49 @@ public:
   enum class Kind { Null, Bool, Int, Float, Str, Bytes, Seq, Set, Map, Record, Opaque };
 
   ReplayValue() = default;
+  ReplayValue(ReplayValue&&) noexcept = default;
+  ReplayValue& operator=(ReplayValue&&) noexcept = default;
+
+  // Values nest as deep as the data they were built from, so copying and
+  // releasing one use a loop.
+  ReplayValue(const ReplayValue& other) {
+    copy_own(other);
+    std::vector<std::pair<const ReplayValue*, ReplayValue*>> stack;
+    if (!other.items_.empty()) stack.emplace_back(&other, this);
+    while (!stack.empty()) {
+      const auto [from, to] = stack.back();
+      stack.pop_back();
+      to->items_.reserve(from->items_.size());
+      for (const ReplayValue& item : from->items_) {
+        to->items_.emplace_back();
+        to->items_.back().copy_own(item);
+        if (!item.items_.empty()) stack.emplace_back(&item, &to->items_.back());
+      }
+    }
+  }
+  ReplayValue& operator=(const ReplayValue& other) { return *this = ReplayValue(other); }
+
+  ~ReplayValue() {
+    // Descend along the last item and remove it once it has no items left. A
+    // destructor must not allocate, so the way back up is kept in the node:
+    // `int_` carries no value in one that has items.
+    ReplayValue* at = this;
+    for (;;) {
+      if (!at->items_.empty()) {
+        ReplayValue* last = &at->items_.back();
+        if (last->items_.empty()) {
+          at->items_.pop_back();
+          continue;
+        }
+        last->int_ = static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(at));
+        at = last;
+        continue;
+      }
+      if (at == this) return;
+      at = reinterpret_cast<ReplayValue*>(static_cast<std::intptr_t>(at->int_));
+      at->items_.pop_back();
+    }
+  }
 
   static ReplayValue null() { return ReplayValue(); }
 
@@ -270,6 +316,16 @@ public:
   const std::vector<std::string>& field_names() const { return names_; }
 
 private:
+  // Copies everything but the items.
+  void copy_own(const ReplayValue& other) {
+    kind_ = other.kind_;
+    bool_ = other.bool_;
+    int_ = other.int_;
+    float_ = other.float_;
+    text_ = other.text_;
+    names_ = other.names_;
+  }
+
   Kind kind_ = Kind::Null;
   bool bool_ = false;
   std::int64_t int_ = 0;
@@ -282,17 +338,6 @@ private:
 // -- the canonical encoding ---------------------------------------------------
 
 namespace replay_detail {
-
-// tag + decimal(len(body)) + ':' + body. The length prefix is what makes
-// `["a","bc"]` and `["ab","c"]` different values: concatenating member
-// encodings without a frame makes them identical, and a harness that cannot
-// tell them apart certifies a graph that reshaped its own output.
-inline void frame(char tag, const std::string& body, std::string& out) {
-  out += tag;
-  out += std::to_string(body.size());
-  out += ':';
-  out += body;
-}
 
 // The exact IEEE-754 bit pattern, so the encoding round-trips every double and
 // does not fold distinct NaN payloads (or +0.0 and -0.0) together the way a
@@ -309,95 +354,304 @@ inline std::string float_bits_hex(double value) {
   return out;
 }
 
-// Returns false and fills `error` when the value has no defined encoding, so
-// the recursion reports the PATH to the offending member rather than the root.
-inline bool encode(const ReplayValue& value, const std::string& path, std::string& out,
-                   std::string& error) {
-  switch (value.kind()) {
-  case ReplayValue::Kind::Null:
-    out += "n0:";
-    return true;
-  case ReplayValue::Kind::Bool:
-    out += value.boolean_value() ? "b1:1" : "b1:0";
-    return true;
-  case ReplayValue::Kind::Int:
-    frame('i', std::to_string(value.int_value()), out);
-    return true;
-  case ReplayValue::Kind::Float:
-    frame('f', float_bits_hex(value.float_value()), out);
-    return true;
-  case ReplayValue::Kind::Str:
-    frame('s', value.text_value(), out);
-    return true;
-  case ReplayValue::Kind::Bytes:
-    frame('y', value.text_value(), out);
-    return true;
-  case ReplayValue::Kind::Seq: {
-    // Member order IS part of the value.
-    std::string body;
-    for (std::size_t i = 0; i < value.items().size(); ++i) {
-      if (!encode(value.items()[i], path + "[" + std::to_string(i) + "]", body, error))
-        return false;
+// The canonical encoding of one value.
+//
+// Every value is one frame: tag + decimal(len(body)) + ':' + body. The length
+// prefix is what makes `["a","bc"]` and `["ab","c"]` different values:
+// concatenating member encodings without a frame makes them identical, and a
+// harness that cannot tell them apart certifies a graph that reshaped its own
+// output.
+//
+// Values nest as deep as the data they were built from, so there is no
+// recursion, and no body is copied into the body around it. The length of a body
+// does not depend on the order of its members. So: list the values, add up the
+// lengths, order the members of sets and maps, and write every byte once.
+class Encoder {
+public:
+  explicit Encoder(const ReplayValue& root) {
+    list(root);
+    measure();
+    order_members();
+  }
+
+  std::string bytes() const { return bytes({0}, frame_size(nodes_[0].body)); }
+
+private:
+  using Kind = ReplayValue::Kind;
+
+  // The encodings of some nodes, the last one first.
+  std::string bytes(std::vector<std::size_t> of, std::size_t size) const {
+    std::string out;
+    out.reserve(size);
+    Walk walk(*this, std::move(of));
+    while (walk.next()) {
+      out += walk.head;
+      out += walk.tail;
     }
-    frame('l', body, out);
-    return true;
+    return out;
   }
-  case ReplayValue::Kind::Set: {
-    // Iteration order is NOT part of the value: order members by their own
-    // encoded bytes, which is a total order over the domain and needs no
-    // cross-type comparison operator.
-    std::vector<std::string> members;
-    members.reserve(value.items().size());
-    for (const auto& item : value.items()) {
-      std::string member;
-      if (!encode(item, path + "{}", member, error)) return false;
-      members.push_back(std::move(member));
+
+  struct Node {
+    const ReplayValue* value;
+    std::size_t parent;
+    std::size_t ordinal;    // its place among the items of the parent
+    std::size_t end = 0;    // the first node after the ones below this one
+    std::size_t body = 0;   // the length of the body
+    std::size_t height = 0; // the levels below this one
+    std::size_t order = 0;  // 1 + the index in orders_, or 0 for the order of the items
+  };
+
+  // Lists the values, parents first.
+  void list(const ReplayValue& root) {
+    std::vector<std::pair<std::size_t, std::size_t>> open; // a node and its next item
+    nodes_.push_back({&root, 0, 0});
+    open.emplace_back(0, 0);
+    while (!open.empty()) {
+      const std::size_t index = open.back().first;
+      const ReplayValue& value = *nodes_[index].value;
+      if (value.kind() == Kind::Opaque) refuse(index);
+      if (open.back().second == value.items().size()) {
+        nodes_[index].end = nodes_.size();
+        open.pop_back();
+        continue;
+      }
+      const std::size_t ordinal = open.back().second++;
+      open.emplace_back(nodes_.size(), 0);
+      nodes_.push_back({&value.items()[ordinal], index, ordinal});
     }
-    std::sort(members.begin(), members.end());
-    std::string body;
-    for (const auto& member : members)
-      body += member;
-    frame('t', body, out);
-    return true;
   }
-  case ReplayValue::Kind::Map: {
-    // Insertion order is NOT part of the value. Sorting the CONCATENATED
-    // key+value encodings (rather than the keys alone) keeps mixed-type keys
-    // orderable without a comparison operator between them.
-    std::vector<std::string> entries;
-    entries.reserve(value.items().size() / 2);
-    for (std::size_t i = 0; i + 1 < value.items().size(); i += 2) {
-      std::string entry;
-      if (!encode(value.items()[i], path + "[key]", entry, error)) return false;
-      if (!encode(value.items()[i + 1], path + "[value]", entry, error)) return false;
-      entries.push_back(std::move(entry));
+
+  // Names the PATH to the offending member rather than the root.
+  [[noreturn]] void refuse(std::size_t index) const {
+    std::vector<std::size_t> below_root;
+    for (std::size_t at = index; at != 0; at = nodes_[at].parent)
+      below_root.push_back(at);
+    std::string path = "value";
+    for (; !below_root.empty(); below_root.pop_back()) {
+      const Node& node = nodes_[below_root.back()];
+      const ReplayValue& parent = *nodes_[node.parent].value;
+      if (parent.kind() == Kind::Seq)
+        path += "[" + std::to_string(node.ordinal) + "]";
+      else if (parent.kind() == Kind::Set)
+        path += "{}";
+      else if (parent.kind() == Kind::Map)
+        path += node.ordinal % 2 == 0 ? "[key]" : "[value]";
+      else
+        path += "." + parent.field_names()[node.ordinal];
     }
-    std::sort(entries.begin(), entries.end());
-    std::string body;
-    for (const auto& entry : entries)
-      body += entry;
-    frame('m', body, out);
-    return true;
+    throw ReplayEncodingError(
+        path + ": '" + nodes_[index].value->text_value() +
+        "' has no canonical encoding; observe a plain value, a record, or a "
+        "map/sequence/set of them instead. Falling back on a host rendering would embed an "
+        "address or a mangled type name and report a false divergence on every run.");
   }
-  case ReplayValue::Kind::Record: {
-    std::string body;
-    frame('s', value.text_value(), body);
-    for (std::size_t i = 0; i < value.items().size(); ++i) {
-      frame('s', value.field_names()[i], body);
-      if (!encode(value.items()[i], path + "." + value.field_names()[i], body, error)) return false;
+
+  static std::size_t frame_size(std::size_t body) { return 2 + std::to_string(body).size() + body; }
+
+  // Children come after their parent, so a pass from the end sees them first.
+  void measure() {
+    for (std::size_t index = nodes_.size(); index-- > 0;) {
+      Node& node = nodes_[index];
+      const ReplayValue& value = *node.value;
+      switch (value.kind()) {
+      case Kind::Null:
+      case Kind::Seq:
+      case Kind::Set:
+      case Kind::Map:
+      case Kind::Opaque:
+        break;
+      case Kind::Bool:
+        node.body = 1;
+        break;
+      case Kind::Int:
+        node.body = std::to_string(value.int_value()).size();
+        break;
+      case Kind::Float:
+        node.body = 16;
+        break;
+      case Kind::Str:
+      case Kind::Bytes:
+        node.body = value.text_value().size();
+        break;
+      case Kind::Record:
+        node.body += frame_size(value.text_value().size());
+        for (const std::string& name : value.field_names())
+          node.body += frame_size(name.size());
+        break;
+      }
+      if (index == 0) break;
+      Node& parent = nodes_[node.parent];
+      parent.body += frame_size(node.body);
+      parent.height = std::max(parent.height, node.height + 1);
     }
-    frame('d', body, out);
-    return true;
   }
-  case ReplayValue::Kind::Opaque:
-    break;
+
+  // Iteration order is NOT part of a set and insertion order is NOT part of a
+  // map: order the members by their own encoded bytes, which is a total order
+  // over the domain and needs no cross-type comparison operator. A member of a
+  // map is a key and its value together, which keeps mixed-type keys orderable.
+  void order_members() {
+    for (std::size_t index = nodes_.size(); index-- > 0;) {
+      const Kind kind = nodes_[index].value->kind();
+      if (kind != Kind::Set && kind != Kind::Map) continue;
+      const std::size_t width = kind == Kind::Map ? 2 : 1;
+      if (nodes_[index].value->items().size() <= width) continue;
+      std::vector<std::size_t> members;
+      for (std::size_t at = index + 1; at < nodes_[index].end;) {
+        members.push_back(at);
+        for (std::size_t i = 0; i < width; ++i)
+          at = nodes_[at].end;
+      }
+      if (nodes_[index].height <= kMaxCopies)
+        sort_by_bytes(members, width);
+      else
+        std::sort(members.begin(), members.end(),
+                  [&](std::size_t a, std::size_t b) { return a != b && member_less(a, b, width); });
+      orders_.push_back(std::move(members));
+      nodes_[index].order = orders_.size();
+    }
   }
-  error = path + ": '" + value.text_value() +
-          "' has no canonical encoding; observe a plain value, a record, or a "
-          "map/sequence/set of them instead. Falling back on a host rendering would embed an "
-          "address or a mangled type name and report a false divergence on every run.";
-  return false;
-}
+
+  // Writing the members out is the fastest way to order them, but it copies every
+  // byte once per level. Values deeper than this are compared in place.
+  static constexpr std::size_t kMaxCopies = 32;
+
+  void sort_by_bytes(std::vector<std::size_t>& members, std::size_t width) const {
+    std::vector<std::pair<std::string, std::size_t>> keyed;
+    keyed.reserve(members.size());
+    for (const std::size_t first : members) {
+      auto of = member(first, width);
+      std::size_t size = 0;
+      for (const std::size_t node : of)
+        size += frame_size(nodes_[node].body);
+      keyed.emplace_back(bytes(std::move(of), size), first);
+    }
+    std::sort(keyed.begin(), keyed.end());
+    for (std::size_t i = 0; i < members.size(); ++i)
+      members[i] = keyed[i].second;
+  }
+
+  bool member_less(std::size_t a, std::size_t b, std::size_t width) const {
+    Walk left(*this, member(a, width));
+    Walk right(*this, member(b, width));
+    // The two are in step. While all bytes were equal, both are at the same place
+    // of the same structure, and the heads and tails there differ or are equal:
+    // each one says where it ends, so none is a proper prefix of the other.
+    while (left.next() && right.next()) {
+      if (const int order = left.head.compare(right.head)) return order < 0;
+      if (const int order = left.tail.compare(right.tail)) return order < 0;
+    }
+    return false;
+  }
+
+  // The nodes of a member, the last one first.
+  std::vector<std::size_t> member(std::size_t first, std::size_t width) const {
+    if (width == 1) return {first};
+    return {nodes_[first].end, first};
+  }
+
+  // Goes through the encoding of some nodes, one value at a time.
+  struct Walk {
+    Walk(const Encoder& encoder_, std::vector<std::size_t> nodes)
+        : encoder(encoder_), stack(std::move(nodes)) {}
+
+    // The bytes of one value without its items: `head`, then `tail`.
+    std::string head;
+    std::string_view tail;
+
+    bool next() {
+      // Only now: a comparison mostly ends before it needs the items.
+      if (entered) push_items(*entered);
+      entered.reset();
+      if (stack.empty()) return false;
+      const std::size_t index = stack.back();
+      stack.pop_back();
+      const Node& node = encoder.nodes_[index];
+      const ReplayValue& value = *node.value;
+      head.clear();
+      tail = {};
+      const ReplayValue& parent = *encoder.nodes_[node.parent].value;
+      if (index != 0 && parent.kind() == Kind::Record) {
+        const std::string& name = parent.field_names()[node.ordinal];
+        open_frame('s', name.size());
+        head += name;
+      }
+      switch (value.kind()) {
+      case Kind::Null:
+        open_frame('n', node.body);
+        break;
+      case Kind::Bool:
+        open_frame('b', node.body);
+        head += value.boolean_value() ? '1' : '0';
+        break;
+      case Kind::Int:
+        open_frame('i', node.body);
+        head += std::to_string(value.int_value());
+        break;
+      case Kind::Float:
+        open_frame('f', node.body);
+        head += float_bits_hex(value.float_value());
+        break;
+      case Kind::Str:
+        open_frame('s', node.body);
+        tail = value.text_value();
+        break;
+      case Kind::Bytes:
+        open_frame('y', node.body);
+        tail = value.text_value();
+        break;
+      case Kind::Seq:
+        open_frame('l', node.body);
+        break;
+      case Kind::Set:
+        open_frame('t', node.body);
+        break;
+      case Kind::Map:
+        open_frame('m', node.body);
+        break;
+      case Kind::Record:
+        open_frame('d', node.body);
+        open_frame('s', value.text_value().size());
+        tail = value.text_value();
+        break;
+      case Kind::Opaque: // refused by list()
+        break;
+      }
+      if (!value.items().empty()) entered = index;
+      return true;
+    }
+
+  private:
+    void open_frame(char tag, std::size_t body) {
+      head += tag;
+      head += std::to_string(body);
+      head += ':';
+    }
+
+    void push_items(std::size_t index) {
+      const Node& node = encoder.nodes_[index];
+      const std::size_t first = stack.size();
+      if (node.order != 0) {
+        const bool pairs = node.value->kind() == Kind::Map;
+        for (const std::size_t member : encoder.orders_[node.order - 1]) {
+          stack.push_back(member);
+          if (pairs) stack.push_back(encoder.nodes_[member].end);
+        }
+      } else {
+        for (std::size_t at = index + 1; at < node.end; at = encoder.nodes_[at].end)
+          stack.push_back(at);
+      }
+      std::reverse(stack.begin() + static_cast<std::ptrdiff_t>(first), stack.end());
+    }
+
+    const Encoder& encoder;
+    std::vector<std::size_t> stack; // the nodes to go through, the next one last
+    std::optional<std::size_t> entered;
+  };
+
+  std::vector<Node> nodes_;
+  std::vector<std::vector<std::size_t>> orders_; // the first nodes of the members
+};
 
 } // namespace replay_detail
 
@@ -409,10 +663,7 @@ inline bool encode(const ReplayValue& value, const std::string& path, std::strin
 // concatenation of members can be confused for another. Anything without a
 // defined encoding throws `ReplayEncodingError`.
 inline std::string canonical_bytes(const ReplayValue& value) {
-  std::string out;
-  std::string error;
-  if (!replay_detail::encode(value, "value", out, error)) throw ReplayEncodingError(error);
-  return out;
+  return replay_detail::Encoder(value).bytes();
 }
 
 // The digest of `value`. In this binding a digest IS the canonical byte string
@@ -442,62 +693,55 @@ inline std::string replay_preview(const ReplayValue& value, std::size_t limit = 
 
 namespace replay_detail {
 
-inline void render(const ReplayValue& value, std::string& out) {
-  switch (value.kind()) {
-  case ReplayValue::Kind::Null:
-    out += "null";
-    return;
-  case ReplayValue::Kind::Bool:
-    out += value.boolean_value() ? "true" : "false";
-    return;
-  case ReplayValue::Kind::Int:
-    out += std::to_string(value.int_value());
-    return;
-  case ReplayValue::Kind::Float:
-    out += "float(0x" + float_bits_hex(value.float_value()) + ")";
-    return;
-  case ReplayValue::Kind::Str:
-    out += '"' + value.text_value() + '"';
-    return;
-  case ReplayValue::Kind::Bytes:
-    out += "0x" + replay_hex(value.text_value());
-    return;
-  case ReplayValue::Kind::Seq:
-  case ReplayValue::Kind::Set: {
-    out += value.kind() == ReplayValue::Kind::Seq ? '[' : '{';
-    for (std::size_t i = 0; i < value.items().size(); ++i) {
-      if (i != 0) out += ", ";
-      render(value.items()[i], out);
+// Stops once `out` is longer than a `limit` other than 0.
+inline void render(const ReplayValue& root, std::string& out, std::size_t limit) {
+  using Kind = ReplayValue::Kind;
+  std::vector<std::pair<const ReplayValue*, std::size_t>> open; // a value and its next item
+  open.emplace_back(&root, 0);
+  while (!open.empty() && (limit == 0 || out.size() <= limit)) {
+    const ReplayValue& value = *open.back().first;
+    const std::size_t next = open.back().second++;
+    const Kind kind = value.kind();
+    switch (kind) {
+    case Kind::Null:
+      out += "null";
+      break;
+    case Kind::Bool:
+      out += value.boolean_value() ? "true" : "false";
+      break;
+    case Kind::Int:
+      out += std::to_string(value.int_value());
+      break;
+    case Kind::Float:
+      out += "float(0x" + float_bits_hex(value.float_value()) + ")";
+      break;
+    case Kind::Str:
+      out += '"' + value.text_value() + '"';
+      break;
+    case Kind::Bytes:
+      out += "0x" + replay_hex(value.text_value());
+      break;
+    case Kind::Opaque:
+      out += "<opaque " + value.text_value() + ">";
+      break;
+    case Kind::Seq:
+    case Kind::Set:
+    case Kind::Map:
+    case Kind::Record:
+      if (next == 0) {
+        if (kind == Kind::Record) out += value.text_value();
+        out += kind == Kind::Seq ? '[' : kind == Kind::Record ? '(' : '{';
+      }
+      if (next < value.items().size()) {
+        if (next != 0) out += kind == Kind::Map && next % 2 != 0 ? ": " : ", ";
+        if (kind == Kind::Record) out += value.field_names()[next] + '=';
+        open.emplace_back(&value.items()[next], 0);
+        continue;
+      }
+      out += kind == Kind::Seq ? ']' : kind == Kind::Record ? ')' : '}';
+      break;
     }
-    out += value.kind() == ReplayValue::Kind::Seq ? ']' : '}';
-    return;
-  }
-  case ReplayValue::Kind::Map: {
-    out += '{';
-    for (std::size_t i = 0; i + 1 < value.items().size(); i += 2) {
-      if (i != 0) out += ", ";
-      render(value.items()[i], out);
-      out += ": ";
-      render(value.items()[i + 1], out);
-    }
-    out += '}';
-    return;
-  }
-  case ReplayValue::Kind::Record: {
-    out += value.text_value();
-    out += '(';
-    for (std::size_t i = 0; i < value.items().size(); ++i) {
-      if (i != 0) out += ", ";
-      out += value.field_names()[i];
-      out += '=';
-      render(value.items()[i], out);
-    }
-    out += ')';
-    return;
-  }
-  case ReplayValue::Kind::Opaque:
-    out += "<opaque " + value.text_value() + ">";
-    return;
+    open.pop_back();
   }
 }
 
@@ -505,7 +749,7 @@ inline void render(const ReplayValue& value, std::string& out) {
 
 inline std::string replay_preview(const ReplayValue& value, std::size_t limit) {
   std::string out;
-  replay_detail::render(value, out);
+  replay_detail::render(value, out, limit);
   if (limit != 0 && out.size() > limit) {
     out.resize(limit - 3);
     out += "...";
