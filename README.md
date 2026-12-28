@@ -48,6 +48,10 @@ no runtime gate and no shared base class (distinct handle types; see
 § *Write protection*). Multiple updates can be grouped with `ctx.batch(...)` so
 invalidation and effect reruns happen once after the outermost batch exits.
 
+What an effect throws leaves the call that ran it: `set`, `batch` or `effect`.
+The effects that were still waiting run with the next write, and the one that
+threw runs again when something it reads changes.
+
 > **`Slot` is the storage sense only.** `SlotId`, `SlotNode`, the arena
 > free-list, and the wire `SlotValue` name the *position that holds a node* of
 > any kind — they are unchanged. Only the former reactive-VALUE sense of "slot"

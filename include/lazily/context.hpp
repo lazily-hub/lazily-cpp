@@ -651,7 +651,9 @@ public:
     } else {
       // Store-without-cascade: dirty-mark the dependent cone, then flush
       // effects ONLY when the cone actually contains an active Effect.
-      if (invalidate_cell_dependents_now(id)) flush_effects();
+      // Effects are also pending after another one threw. They may wait for a
+      // computed that is dirty already, and then the walk does not find them.
+      if (invalidate_cell_dependents_now(id) || !pending_effects_.empty()) flush_effects();
     }
   }
 
@@ -720,21 +722,41 @@ public:
   }
 
   // -- Batch API --
+  //
+  // The effects run when the outermost batch ends, and what one of them throws
+  // leaves `batch`. When `run` throws, its writes still count and its own
+  // exception is the one that leaves.
   template <typename F> auto batch(F&& run) {
     batch_depth_++;
     struct Guard {
       ContextImpl* ctx;
-      ~Guard() { ctx->finish_batch(); }
+      bool finished = false;
+      void finish() {
+        finished = true;
+        ctx->finish_batch();
+      }
+      ~Guard() {
+        if (finished) return;
+        try {
+          finish();
+        } catch (...) { // `run` threw already
+        }
+      }
     } guard{this};
-    return run(*this);
+    if constexpr (std::is_void_v<decltype(run(*this))>) {
+      run(*this);
+      guard.finish();
+    } else {
+      auto result = run(*this);
+      guard.finish();
+      return result;
+    }
   }
 
   bool is_batching() { return batch_depth_ > 0; }
 
   // -- Effect API --
   template <typename F> Effect effect(F&& run) {
-    auto id = alloc_id();
-    EffectNode node;
     static_assert(std::is_invocable_v<F&, Compute&>,
                   "#lzcellkernel: an effect closure must run through the "
                   "value-threaded Compute view — take (Compute&) or (auto&), "
@@ -742,17 +764,12 @@ public:
     auto run_fn = EffectFn([f = std::forward<F>(run)](Compute& cv) -> CleanupFn {
       return f(cv); // fortified: effect tracks through its compute view
     });
-    node.run = EffectFnPtr(new RcBox<EffectFn>(std::move(run_fn)), typename EffectFnPtr::adopt_t{});
-    node.force_run = true;
-    insert_node(id, Node(std::move(node)));
-    schedule_effect(id, false);
+    const Effect handle = add_effect(std::move(run_fn));
     flush_effects();
-    return Effect(id, node_generation(id));
+    return handle;
   }
 
   template <typename F> Effect effect_void(F&& run) {
-    auto id = alloc_id();
-    EffectNode node;
     static_assert(std::is_invocable_v<F&, Compute&>,
                   "#lzcellkernel: an effect closure must run through the "
                   "value-threaded Compute view — take (Compute&) or (auto&), "
@@ -761,12 +778,9 @@ public:
       f(cv);
       return CleanupFn{};
     });
-    node.run = EffectFnPtr(new RcBox<EffectFn>(std::move(run_fn)), typename EffectFnPtr::adopt_t{});
-    node.force_run = true;
-    insert_node(id, Node(std::move(node)));
-    schedule_effect(id, false);
+    const Effect handle = add_effect(std::move(run_fn));
     flush_effects();
-    return Effect(id, node_generation(id));
+    return handle;
   }
 
   void dispose_effect(const Effect& handle) {
@@ -1010,12 +1024,18 @@ public:
       if (!slot) return;       // not a computed cell (or disposed): ignore
       if (slot->eager) return; // bit alone makes the transition idempotent
     }
-    // Attach the puller. `effect_void` may reallocate `nodes_`, so set the bit
+    // Attach the puller. `add_effect` may reallocate `nodes_`, so set the bit
     // AFTER, re-fetching the node.
     auto slot_handle = Computed<T>(id, node_generation(id));
-    Effect eff = effect_void([slot_handle](Compute& ctx) { ctx.template get_rc<T>(slot_handle); });
+    Effect eff = add_effect(EffectFn([slot_handle](Compute& ctx) -> CleanupFn {
+      ctx.template get_rc<T>(slot_handle);
+      return CleanupFn{};
+    }));
     if (auto* slot = get_slot_node(id)) slot->eager = true;
     eager_by_[id.value] = eff;
+    // Last, because the computed may throw. It is eager then too, and `lazy`
+    // finds the puller.
+    flush_effects();
   }
 
   /// Make the computed cell named by `id` lazy: dispose its puller, clear the
@@ -1038,7 +1058,7 @@ public:
   // -- Clearing --
   template <typename T> bool is_set(const Computed<T>& handle) {
     auto* slot = get_slot_node(handle.id());
-    return slot && slot->value && !slot->dirty;
+    return slot && slot->value && !slot->dirty && !slot->force_recompute;
   }
 
   void clear_slot(SlotId id) {
@@ -1242,6 +1262,17 @@ private:
     bump_generation(id); // a Compute stamped at the old generation stops tracking
     nodes_[*idx] = EmptyNode{};
     free_ids_.push_back(id.value);
+  }
+
+  /// Insert an effect and schedule its first run, without running it.
+  Effect add_effect(EffectFn run) {
+    const SlotId id = alloc_id();
+    EffectNode node;
+    node.run = EffectFnPtr(new RcBox<EffectFn>(std::move(run)), typename EffectFnPtr::adopt_t{});
+    node.force_run = true;
+    insert_node(id, Node(std::move(node)));
+    schedule_effect(id, false);
+    return Effect(id, node_generation(id));
   }
 
   void insert_node(SlotId id, Node node) {
@@ -1472,6 +1503,26 @@ private:
     return node && std::holds_alternative<SlotNode>(*node);
   }
 
+  // Let the next write through `id` and what it depends on.
+  //
+  // A write stops at a slot that is dirty, because the readers of that slot were
+  // told before and have not read it since. That is not so for a reader that an
+  // exception stopped: it is not waiting for a run any more. So the slots it did
+  // not get to are no longer dirty, but still have to be computed.
+  void rearm_after_error(SlotId id) {
+    SmallVec<SlotId, 16> stack;
+    stack.push_back(id);
+    while (!stack.empty()) {
+      auto* slot = get_slot_node(stack.back());
+      stack.pop_back();
+      if (!slot || !slot->dirty) continue;
+      slot->dirty = false;
+      slot->force_recompute = true;
+      for (SlotId dep : slot->dependencies)
+        stack.push_back(dep);
+    }
+  }
+
   void clear_slot_dirty_flags(SlotId id) {
     if (auto* slot = get_slot_node(id)) {
       slot->dirty = false;
@@ -1673,25 +1724,36 @@ private:
     unschedule_effect(id);
   }
 
+  // What an effect throws leaves the flush. The effects behind it stay pending
+  // for the next one.
   void flush_effects() {
     if (flushing_effects_) return;
     flushing_effects_ = true;
-    while (true) {
-      SlotId id;
-      {
-        if (pending_effects_.empty()) {
-          flushing_effects_ = false;
-          return;
-        }
-        id = pending_effects_.pop_front();
-        unschedule_effect(id);
-      }
+    struct Guard {
+      bool& flushing;
+      ~Guard() { flushing = false; }
+    } guard{flushing_effects_};
+    while (!pending_effects_.empty()) {
+      const SlotId id = pending_effects_.pop_front();
+      unschedule_effect(id);
       run_effect(id);
     }
   }
 
   void run_effect(SlotId id) {
-    if (!effect_should_run(id)) return;
+    const Effect self(id, node_generation(id));
+    bool should_run;
+    try {
+      should_run = effect_should_run(id);
+    } catch (...) {
+      if (auto* effect = failed_effect(self)) {
+        remove_pending_effect(id);
+        for (SlotId dep : effect->dependencies)
+          rearm_after_error(dep);
+      }
+      throw;
+    }
+    if (!should_run) return;
     remove_pending_effect(id);
 
     EffectFnPtr run;
@@ -1710,12 +1772,24 @@ private:
 
     for (auto dep_id : old_deps)
       remove_dependent_edge(dep_id, id);
-    if (cleanup) cleanup();
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch (...) {
+        // The effect reads nothing now, so no write would reach it. It keeps its
+        // place in the queue instead.
+        if (failed_effect(self)) schedule_effect(id, true);
+        throw;
+      }
+    }
 
     CleanupFn next_cleanup;
-    {
-      Compute cv(*this, id, node_generation(id));
+    try {
+      Compute cv(*this, id, self.generation);
       next_cleanup = (*run).value(cv);
+    } catch (...) {
+      (void)failed_effect(self);
+      throw;
     }
 
     auto* node = get_node(id);
@@ -1729,6 +1803,15 @@ private:
     } else if (next_cleanup) {
       next_cleanup();
     }
+  }
+
+  // An effect that did not finish its run: the next write that reaches it runs
+  // it, even when that write changes no value. Null when it is disposed.
+  EffectNode* failed_effect(const Effect& handle) {
+    if (!is_effect_active(handle)) return nullptr;
+    auto* effect = std::get_if<EffectNode>(get_node(handle.id));
+    effect->force_run = true;
+    return effect;
   }
 
   bool effect_should_run(SlotId id) {
@@ -1904,6 +1987,7 @@ private:
       try {
         (void)ctx_->refresh_slot(dep);
       } catch (...) {
+        ctx_->rearm_after_error(dep);
         track(dep); // a reader of a computed that threw stays subscribed
         throw;
       }
