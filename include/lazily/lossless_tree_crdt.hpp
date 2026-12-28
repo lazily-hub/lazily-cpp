@@ -124,29 +124,7 @@ struct TreeVersionFrontier {
 inline const OpId kTreeRoot = {0, 0};
 
 inline std::vector<int> tree_key_between(const std::vector<int>* lo, const std::vector<int>* hi) {
-  if (!lo && !hi) return {128};
-  if (!lo) {
-    if (hi->front() > 1) return {hi->front() / 2};
-    std::vector<int> result = *hi;
-    result.push_back(128);
-    return result;
-  }
-  if (!hi) {
-    std::vector<int> result = *lo;
-    result.push_back(128);
-    return result;
-  }
-  size_t min_len = std::min(lo->size(), hi->size());
-  for (size_t i = 0; i < min_len; ++i) {
-    if (lo->at(i) < hi->at(i) && hi->at(i) - lo->at(i) > 1) {
-      std::vector<int> result(lo->begin(), lo->begin() + i + 1);
-      result.back() = (lo->at(i) + hi->at(i)) / 2;
-      return result;
-    }
-  }
-  std::vector<int> result = *lo;
-  result.push_back(128);
-  return result;
+  return fractional_key_between(lo, hi);
 }
 
 struct TreeNode {

@@ -91,6 +91,7 @@ lazily_add_sanitized_test(text_depth)
 lazily_add_sanitized_test(codec_depth)
 lazily_add_sanitized_test(lossless_tree_depth)
 lazily_add_sanitized_test(document_depth)
+lazily_add_sanitized_test(position_keys)
 
 add_executable(test_core test_core.cpp)
 target_link_libraries(test_core PRIVATE lazily)

@@ -486,38 +486,33 @@ struct Position {
   bool operator==(const Position& o) const { return compare(o) == 0; }
 };
 
+/// A key strictly between `lo` and `hi`; null is an open end. Keys compare digit
+/// by digit, a prefix first, so nothing fits between `k` and `k` followed by
+/// zeros only. No key returned here ends in zero.
+template <typename Digit>
+std::vector<Digit> fractional_key_between(const std::vector<Digit>* lo,
+                                          const std::vector<Digit>* hi) {
+  const size_t cap = (lo ? lo->size() : 0) + (hi ? hi->size() : 0) + 2;
+  bool open = hi == nullptr; // only `lo` still bounds the rest
+  std::vector<Digit> key;
+  for (size_t i = 0; i <= cap; ++i) {
+    const int a = lo && i < lo->size() ? (*lo)[i] : 0;
+    const int b = open ? 256 : i < hi->size() ? (*hi)[i] : 0;
+    if (a + 1 < b) {
+      key.push_back(static_cast<Digit>((a + b) / 2));
+      return key;
+    }
+    key.push_back(static_cast<Digit>(a));
+    if (a < b) open = true;
+  }
+  // `lo` is not below `hi`.
+  key.push_back(128);
+  return key;
+}
+
 inline std::vector<uint8_t> key_between(const std::vector<uint8_t>* lo,
                                         const std::vector<uint8_t>* hi) {
-  // Simple midpoint fractional index
-  if (!lo && !hi) return {128};
-  if (!lo) {
-    std::vector<uint8_t> result;
-    if (hi->front() > 1) {
-      result.push_back(hi->front() / 2);
-    } else {
-      result = *hi;
-      result.push_back(128);
-    }
-    return result;
-  }
-  if (!hi) {
-    std::vector<uint8_t> result = *lo;
-    result.push_back(128);
-    return result;
-  }
-  // Find first differing byte
-  size_t min_len = std::min(lo->size(), hi->size());
-  for (size_t i = 0; i < min_len; ++i) {
-    if (lo->at(i) < hi->at(i) && hi->at(i) - lo->at(i) > 1) {
-      std::vector<uint8_t> result(lo->begin(), lo->begin() + i + 1);
-      result.back() = (lo->at(i) + hi->at(i)) / 2;
-      return result;
-    }
-  }
-  // lo is a prefix of hi (or equal)
-  std::vector<uint8_t> result = *lo;
-  result.push_back(128);
-  return result;
+  return fractional_key_between(lo, hi);
 }
 
 template <typename Id, typename V> struct SeqEntry {
