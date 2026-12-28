@@ -5,6 +5,7 @@
 #include <lazily/types.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -249,23 +250,41 @@ public:
   size_t gc_with(std::function<bool(OpId)> is_stable) {
     visible_valid_ = false; // removing tombstones changes the element set
     size_t collected = 0;
-    // Collect tombstones that are stable AND not referenced as an origin
-    std::unordered_set<OpId> referenced;
+    // Collecting an element can free the one it was typed after, so a deleted
+    // run unravels from its end. Count what still hangs off each element and
+    // follow the origins, as lazily-rs does.
+    std::unordered_map<OpId, size_t> dependents;
     for (auto& [_, elem] : elems_) {
-      if (elem.origin) referenced.insert(*elem.origin);
+      if (elem.origin) ++dependents[*elem.origin];
     }
-    for (auto it = elems_.begin(); it != elems_.end();) {
-      auto& [id, elem] = *it;
-      if (elem.deleted && is_stable(*elem.deleted) && !referenced.count(id)) {
-        // Remove from by_origin
-        auto origin_key = elem.origin.value_or(kTextRootKey);
-        auto& bucket = by_origin_[origin_key];
-        bucket.erase(std::remove(bucket.begin(), bucket.end(), id), bucket.end());
-        it = elems_.erase(it);
-        ++collected;
-      } else {
-        ++it;
+    std::vector<OpId> collectable;
+    for (auto& [id, elem] : elems_) {
+      if (elem.deleted && !dependents.count(id) && is_stable(*elem.deleted)) {
+        collectable.push_back(id);
       }
+    }
+    std::unordered_set<OpId> origins;
+    while (!collectable.empty()) {
+      auto it = elems_.find(collectable.back());
+      collectable.pop_back();
+      const auto origin = it->second.origin;
+      elems_.erase(it);
+      ++collected;
+      origins.insert(origin.value_or(kTextRootKey));
+      if (!origin || --dependents[*origin] != 0) continue;
+      auto left = elems_.find(*origin);
+      if (left != elems_.end() && left->second.deleted && is_stable(*left->second.deleted)) {
+        collectable.push_back(*origin);
+      }
+    }
+    for (auto& origin : origins) {
+      auto bucket = by_origin_.find(origin);
+      if (bucket == by_origin_.end()) continue;
+      auto& ids = bucket->second;
+      ids.erase(std::remove_if(ids.begin(), ids.end(),
+                               [this](const OpId& id) { return !elems_.count(id); }),
+                ids.end());
+      if (ids.empty()) by_origin_.erase(bucket);
     }
     return collected;
   }
@@ -293,7 +312,7 @@ private:
 
   void rebuild_visible() const {
     visible_order_.clear();
-    traverse(kTextRootKey, visible_order_);
+    traverse(visible_order_);
     visible_valid_ = true;
   }
   void ensure_visible() const {
@@ -317,17 +336,28 @@ private:
     return visible_order_;
   }
 
-  void traverse(const OpId& origin, std::vector<OpId>& out) const {
-    auto it = by_origin_.find(origin);
-    if (it == by_origin_.end()) return;
-    // Sort children descending by OpId (most recent first)
-    auto children = it->second;
-    std::sort(children.begin(), children.end(), [](const OpId& a, const OpId& b) { return b < a; });
-    for (auto& child : children) {
-      auto eit = elems_.find(child);
-      if (eit == elems_.end()) continue;
-      if (!eit->second.deleted) out.push_back(child);
-      traverse(child, out);
+  // Depth first with an explicit stack: a chain of left-origins is as long as
+  // the text. The smallest id goes on the stack first, so that the most recent
+  // sibling comes off first.
+  void traverse(std::vector<OpId>& out) const {
+    std::vector<OpId> stack;
+    auto push_children = [&](const OpId& origin) {
+      auto it = by_origin_.find(origin);
+      if (it == by_origin_.end()) return;
+      const auto first = static_cast<std::ptrdiff_t>(stack.size());
+      stack.insert(stack.end(), it->second.begin(), it->second.end());
+      std::sort(stack.begin() + first, stack.end());
+    };
+    push_children(kTextRootKey);
+    while (!stack.empty()) {
+      const OpId id = stack.back();
+      stack.pop_back();
+      auto it = elems_.find(id);
+      if (it == elems_.end()) continue;
+      if (!it->second.deleted) out.push_back(id);
+      // A malformed op can carry the id that stands for the document start. Its
+      // children are being walked already.
+      if (!(id == kTextRootKey)) push_children(id);
     }
   }
 };
