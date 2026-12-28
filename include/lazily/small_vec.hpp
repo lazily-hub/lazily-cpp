@@ -37,14 +37,9 @@ public:
     }
   }
 
-  SmallVec(SmallVec&& other) noexcept {
-    if constexpr (kTrivial) {
-      copy_trivial(other);
-      other.raw_size_ = 0;
-    } else {
-      move_from(other);
-    }
-  }
+  // A move takes the heap buffer over. Copying it, as a trivial element type
+  // would allow, leaks the buffer of the emptied source.
+  SmallVec(SmallVec&& other) noexcept { move_from(other); }
 
   SmallVec& operator=(const SmallVec& other) {
     if (this != &other) {
@@ -61,14 +56,8 @@ public:
 
   SmallVec& operator=(SmallVec&& other) noexcept {
     if (this != &other) {
-      if constexpr (kTrivial) {
-        destroy_release_reset();
-        copy_trivial(other);
-        other.raw_size_ = 0;
-      } else {
-        destroy_release_reset();
-        move_from(other);
-      }
+      destroy_release_reset();
+      move_from(other);
     }
     return *this;
   }

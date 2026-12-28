@@ -70,6 +70,24 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 lazily_add_spec_conformance_test(StdlibConformance test_stdlib_conformance)
 
+# These walk deep or cyclic structures and own nodes across them, so they run
+# under the sanitizers, as the stdlib runner above does.
+function(lazily_add_sanitized_test _name)
+  add_executable(test_${_name} test_${_name}.cpp)
+  target_link_libraries(test_${_name} PRIVATE lazily)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_${_name} PRIVATE
+      -fsanitize=address,undefined
+      -fno-sanitize-recover=undefined
+      -fno-omit-frame-pointer)
+    target_link_options(test_${_name} PRIVATE
+      -fsanitize=address,undefined)
+  endif()
+  add_test(NAME ${_name} COMMAND test_${_name})
+endfunction()
+
+lazily_add_sanitized_test(computed_consistency)
+
 add_executable(test_core test_core.cpp)
 target_link_libraries(test_core PRIVATE lazily)
 add_test(NAME core COMMAND test_core)
