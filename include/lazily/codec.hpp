@@ -290,7 +290,7 @@ inline Snapshot unpack_snapshot(MsgUnpacker& u) {
       s.epoch = u.read_i64();
     else if (k == "nodes") {
       uint32_t m = u.read_array_header();
-      s.nodes.reserve(m);
+      s.nodes.reserve(u.reservable(m));
       for (uint32_t j = 0; j < m; ++j) {
         NodeSnapshot nd;
         uint32_t fn = u.read_map_header();
@@ -311,7 +311,7 @@ inline Snapshot unpack_snapshot(MsgUnpacker& u) {
       }
     } else if (k == "edges") {
       uint32_t m = u.read_array_header();
-      s.edges.reserve(m);
+      s.edges.reserve(u.reservable(m));
       for (uint32_t j = 0; j < m; ++j) {
         EdgeSnapshot e;
         uint32_t fn = u.read_map_header();
@@ -328,7 +328,7 @@ inline Snapshot unpack_snapshot(MsgUnpacker& u) {
       }
     } else if (k == "roots") {
       uint32_t m = u.read_array_header();
-      s.roots.reserve(m);
+      s.roots.reserve(u.reservable(m));
       for (uint32_t j = 0; j < m; ++j)
         s.roots.push_back(u.read_i64());
     } else {
@@ -459,7 +459,7 @@ inline Delta unpack_delta(MsgUnpacker& u) {
       d.epoch = u.read_i64();
     else if (k == "ops") {
       uint32_t m = u.read_array_header();
-      d.ops.reserve(m);
+      d.ops.reserve(u.reservable(m));
       for (uint32_t j = 0; j < m; ++j) {
         uint32_t fn = u.read_map_header();
         int op_kind = -1;
@@ -573,7 +573,7 @@ inline CrdtSync unpack_crdt_sync(MsgUnpacker& u) {
     std::string_view k = u.read_str_view();
     if (k == "frontier") {
       uint32_t m = u.read_array_header();
-      c.frontier.reserve(m);
+      c.frontier.reserve(u.reservable(m));
       for (uint32_t j = 0; j < m; ++j) {
         uint32_t fn = u.read_array_header();
         if (fn != 2)
@@ -585,7 +585,7 @@ inline CrdtSync unpack_crdt_sync(MsgUnpacker& u) {
       }
     } else if (k == "ops") {
       uint32_t m = u.read_array_header();
-      c.ops.reserve(m);
+      c.ops.reserve(u.reservable(m));
       for (uint32_t j = 0; j < m; ++j) {
         CrdtOp o{};
         uint32_t fn = u.read_map_header();
@@ -1009,15 +1009,15 @@ inline Snapshot unpack_snapshot_positional(MsgUnpacker& u) {
   Snapshot s;
   s.epoch = u.read_i64();
   uint32_t m = u.read_array_header();
-  s.nodes.reserve(m);
+  s.nodes.reserve(u.reservable(m));
   for (uint32_t i = 0; i < m; ++i)
     s.nodes.push_back(unpack_node_snapshot_positional(u));
   m = u.read_array_header();
-  s.edges.reserve(m);
+  s.edges.reserve(u.reservable(m));
   for (uint32_t i = 0; i < m; ++i)
     s.edges.push_back(unpack_edge_snapshot_positional(u));
   m = u.read_array_header();
-  s.roots.reserve(m);
+  s.roots.reserve(u.reservable(m));
   for (uint32_t i = 0; i < m; ++i)
     s.roots.push_back(u.read_i64());
   for (uint32_t i = 5; i < n; ++i)
@@ -1089,11 +1089,11 @@ inline CrdtSync unpack_crdt_sync_positional(MsgUnpacker& u) {
     throw std::runtime_error("codec: CrdtSync positional schema mismatch");
   CrdtSync c;
   uint32_t m = u.read_array_header();
-  c.frontier.reserve(m);
+  c.frontier.reserve(u.reservable(m));
   for (uint32_t i = 0; i < m; ++i)
     c.frontier.push_back(unpack_stamp_frontier_entry_positional(u));
   m = u.read_array_header();
-  c.ops.reserve(m);
+  c.ops.reserve(u.reservable(m));
   for (uint32_t i = 0; i < m; ++i)
     c.ops.push_back(unpack_crdt_op_positional(u));
   for (uint32_t i = 3; i < n; ++i)
@@ -1289,7 +1289,7 @@ inline Delta unpack_delta_positional(MsgUnpacker& u) {
   d.base_epoch = u.read_i64();
   d.epoch = u.read_i64();
   uint32_t m = u.read_array_header();
-  d.ops.reserve(m);
+  d.ops.reserve(u.reservable(m));
   for (uint32_t i = 0; i < m; ++i)
     d.ops.push_back(unpack_delta_op_positional(u));
   for (uint32_t i = 4; i < n; ++i)

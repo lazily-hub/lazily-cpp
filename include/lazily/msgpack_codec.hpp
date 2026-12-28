@@ -54,43 +54,65 @@ namespace lazily {
 
 // -- generic DOM <-> MessagePack bridge ---------------------------------------
 
-inline void msgpack_pack_json(MsgPacker& packer, const JsonValue& value) {
-  switch (value.type) {
-  case JsonValue::Type::Null:
-    packer.nil();
-    return;
-  case JsonValue::Type::Bool:
-    packer.boolean(value.boolean);
-    return;
-  case JsonValue::Type::Int:
-    packer.i64(value.integer);
-    return;
-  case JsonValue::Type::Double:
-    // No `IpcMessage` field is floating point (§ IpcMessage: every field is an
-    // integer, string, or byte sequence). Refusing here keeps a future
-    // double-valued field from silently acquiring a wire form nothing agreed
-    // on, rather than encoding one this packer cannot read back.
-    msgpack_codec_fail("frames carry no floating-point fields");
-  case JsonValue::Type::String:
-    packer.str(value.string);
-    return;
-  case JsonValue::Type::Array:
-    packer.array_header(static_cast<uint32_t>(value.array.size()));
-    for (const auto& element : value.array)
-      msgpack_pack_json(packer, element);
-    return;
-  case JsonValue::Type::Object:
-    packer.map_header(static_cast<uint32_t>(value.object.size()));
-    for (const auto& member : value.object) {
-      packer.str(member.first);
-      msgpack_pack_json(packer, member.second);
+inline void msgpack_pack_json(MsgPacker& packer, const JsonValue& root) {
+  struct Open {
+    const JsonValue* value;
+    size_t next; // index of the next child
+  };
+  std::vector<Open> open;
+  const JsonValue* value = &root;
+  for (;;) {
+    switch (value->type) {
+    case JsonValue::Type::Null:
+      packer.nil();
+      break;
+    case JsonValue::Type::Bool:
+      packer.boolean(value->boolean);
+      break;
+    case JsonValue::Type::Int:
+      packer.i64(value->integer);
+      break;
+    case JsonValue::Type::Double:
+      // No `IpcMessage` field is floating point (§ IpcMessage: every field is an
+      // integer, string, or byte sequence). Refusing here keeps a future
+      // double-valued field from silently acquiring a wire form nothing agreed
+      // on, rather than encoding one this packer cannot read back.
+      msgpack_codec_fail("frames carry no floating-point fields");
+    case JsonValue::Type::String:
+      packer.str(value->string);
+      break;
+    case JsonValue::Type::Array:
+      packer.array_header(static_cast<uint32_t>(value->array.size()));
+      open.push_back({value, 0});
+      break;
+    case JsonValue::Type::Object:
+      packer.map_header(static_cast<uint32_t>(value->object.size()));
+      open.push_back({value, 0});
+      break;
+    default:
+      msgpack_codec_fail("unknown JSON value type");
     }
-    return;
+    // Go on with the next child of the innermost container that has one left.
+    while (!open.empty()) {
+      const JsonValue& top = *open.back().value;
+      if (open.back().next < (top.is_array() ? top.array.size() : top.object.size())) break;
+      open.pop_back();
+    }
+    if (open.empty()) return;
+    Open& top = open.back();
+    if (top.value->is_array()) {
+      value = &top.value->array[top.next++];
+    } else {
+      const auto& member = top.value->object[top.next++];
+      packer.str(member.first);
+      value = &member.second;
+    }
   }
-  msgpack_codec_fail("unknown JSON value type");
 }
 
-inline JsonValue msgpack_unpack_json(MsgUnpacker& unpacker) {
+// Reads one scalar, or the header of a container, whose element count goes to
+// `count`.
+inline JsonValue msgpack_unpack_head(MsgUnpacker& unpacker, uint32_t& count) {
   switch (unpacker.peek_kind()) {
   case MsgUnpacker::Kind::Nil:
     unpacker.expect_nil();
@@ -108,28 +130,59 @@ inline JsonValue msgpack_unpack_json(MsgUnpacker& unpacker) {
     // and no conforming peer can read — a private extension wearing the
     // `msgpack` token, which is the defect this header exists to remove.
     msgpack_codec_fail("byte payloads are arrays of integers on this wire, not msgpack `bin`");
-  case MsgUnpacker::Kind::Array: {
-    const uint32_t count = unpacker.read_array_header();
-    JsonArray out;
-    out.reserve(count);
-    for (uint32_t i = 0; i < count; ++i)
-      out.push_back(msgpack_unpack_json(unpacker));
-    return JsonValue::of_array(std::move(out));
-  }
-  case MsgUnpacker::Kind::Map: {
-    const uint32_t count = unpacker.read_map_header();
-    JsonObject out;
-    out.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-      if (unpacker.peek_kind() != MsgUnpacker::Kind::Str)
-        msgpack_codec_fail("named-field maps require string keys");
-      std::string key = unpacker.read_str();
-      out.emplace_back(std::move(key), msgpack_unpack_json(unpacker));
-    }
-    return JsonValue::of_object(std::move(out));
-  }
+  case MsgUnpacker::Kind::Array:
+    count = unpacker.read_array_header();
+    return JsonValue::empty_array();
+  case MsgUnpacker::Kind::Map:
+    count = unpacker.read_map_header();
+    return JsonValue::empty_object();
   default:
     msgpack_codec_fail("unsupported MessagePack value in frame");
+  }
+}
+
+// Containers are built in place, with the open ones on a stack: a peer decides
+// how deep a frame nests. An open container is always the last child of the one
+// before it, so their addresses do not change.
+inline JsonValue msgpack_unpack_json(MsgUnpacker& unpacker) {
+  struct Open {
+    JsonValue* value;
+    uint32_t left; // children still to read
+  };
+  JsonValue root;
+  std::vector<Open> open;
+  JsonValue* slot = &root;
+  // Values and keys that open containers have announced and that are not read
+  // yet. Each takes at least one byte, so a count is worth reserving for only
+  // while the frame can hold them all.
+  uint64_t owed = 0;
+  for (;;) {
+    uint32_t count = 0;
+    *slot = msgpack_unpack_head(unpacker, count);
+    if (count != 0) {
+      owed += slot->is_array() ? uint64_t{count} : uint64_t{2} * count;
+      if (owed <= unpacker.remaining()) {
+        if (slot->is_array())
+          slot->array.reserve(count);
+        else
+          slot->object.reserve(count);
+      }
+      open.push_back({slot, count});
+    }
+    while (!open.empty() && open.back().left == 0)
+      open.pop_back();
+    if (open.empty()) return root;
+    JsonValue& parent = *open.back().value;
+    --open.back().left;
+    --owed;
+    if (parent.is_array()) {
+      slot = &parent.array.emplace_back();
+      continue;
+    }
+    --owed;
+    if (unpacker.peek_kind() != MsgUnpacker::Kind::Str)
+      msgpack_codec_fail("named-field maps require string keys");
+    slot = &parent.object.emplace_back(unpacker.read_str(), JsonValue()).second;
   }
 }
 

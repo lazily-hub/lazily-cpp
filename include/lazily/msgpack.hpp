@@ -155,6 +155,11 @@ public:
   bool eof() const { return p_ >= end_; }
   size_t remaining() const { return end_ - p_; }
 
+  // How many elements to reserve for an announced count. A length prefix is a
+  // claim: five bytes can announce 2^32 elements. Every element takes at least
+  // one byte, so a count that the rest of the frame cannot hold gets nothing.
+  size_t reservable(uint32_t count) const { return count <= remaining() ? count : 0; }
+
   // Peek the next value's wire category without consuming.
   enum class Kind { Nil, Bool, Int, Str, Bin, Array, Map, Float, Ext, Other };
   Kind peek_kind() const {
@@ -350,36 +355,39 @@ public:
 
   // Skip any value (used to ignore unknown map keys for forward compatibility).
   void skip() {
+    // Values still to skip. A counter and not a call per level, because a peer
+    // decides how deep an unknown field nests.
+    uint64_t left = 1;
+    while (left != 0) {
+      --left;
+      left += skip_one();
+    }
+  }
+
+private:
+  // Skips one scalar or one container header, and returns the number of values
+  // that the container holds.
+  uint64_t skip_one() {
     switch (peek_kind()) {
     case Kind::Nil:
       expect_nil();
-      break;
+      return 0;
     case Kind::Bool:
       (void)read_bool();
-      break;
+      return 0;
     case Kind::Int:
       (void)read_i64();
-      break;
+      return 0;
     case Kind::Str:
-      (void)read_str();
-      break;
+      (void)read_str_view();
+      return 0;
     case Kind::Bin:
       (void)read_bin();
-      break;
-    case Kind::Array: {
-      uint32_t n = read_array_header();
-      for (uint32_t i = 0; i < n; ++i)
-        skip();
-      break;
-    }
-    case Kind::Map: {
-      uint32_t n = read_map_header();
-      for (uint32_t i = 0; i < n; ++i) {
-        skip();
-        skip();
-      }
-      break;
-    }
+      return 0;
+    case Kind::Array:
+      return read_array_header();
+    case Kind::Map:
+      return uint64_t{2} * read_map_header();
     default:
       throw std::runtime_error("msgpack: cannot skip unsupported value");
     }

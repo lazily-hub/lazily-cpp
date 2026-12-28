@@ -88,6 +88,7 @@ endfunction()
 
 lazily_add_sanitized_test(computed_consistency)
 lazily_add_sanitized_test(text_depth)
+lazily_add_sanitized_test(codec_depth)
 
 add_executable(test_core test_core.cpp)
 target_link_libraries(test_core PRIVATE lazily)

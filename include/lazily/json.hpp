@@ -53,6 +53,62 @@ struct JsonValue {
   JsonObject object;
 
   JsonValue() = default;
+  JsonValue(JsonValue&&) noexcept = default;
+  JsonValue& operator=(JsonValue&&) noexcept = default;
+
+  // Copying and destroying walk the tree in a loop. The implicit forms call
+  // themselves once per level, and a peer decides how deep a frame nests.
+  JsonValue(const JsonValue& other) {
+    struct Pending {
+      const JsonValue* from;
+      JsonValue* to;
+    };
+    copy_scalars(other);
+    if (!other.has_children()) return;
+    std::vector<Pending> pending{{&other, this}};
+    while (!pending.empty()) {
+      const Pending at = pending.back();
+      pending.pop_back();
+      // Reserved, so the addresses put on the stack stay valid.
+      at.to->array.reserve(at.from->array.size());
+      for (const auto& element : at.from->array) {
+        JsonValue& copy = at.to->array.emplace_back();
+        copy.copy_scalars(element);
+        if (element.has_children()) pending.push_back({&element, &copy});
+      }
+      at.to->object.reserve(at.from->object.size());
+      for (const auto& member : at.from->object) {
+        JsonValue& copy = at.to->object.emplace_back(member.first, JsonValue()).second;
+        copy.copy_scalars(member.second);
+        if (member.second.has_children()) pending.push_back({&member.second, &copy});
+      }
+    }
+  }
+  JsonValue& operator=(const JsonValue& other) {
+    if (this != &other) *this = JsonValue(other);
+    return *this;
+  }
+
+  ~JsonValue() {
+    // Descend along the last child and remove it once it has no children left.
+    // A destructor must not allocate, so the way back up is kept in the node:
+    // `integer` carries no value in one that has children.
+    JsonValue* at = this;
+    for (;;) {
+      if (JsonValue* last = at->last_child()) {
+        if (!last->has_children()) {
+          at->drop_last_child();
+          continue;
+        }
+        last->integer = static_cast<int64_t>(reinterpret_cast<std::intptr_t>(at));
+        at = last;
+        continue;
+      }
+      if (at == this) return;
+      at = reinterpret_cast<JsonValue*>(static_cast<std::intptr_t>(at->integer));
+      at->drop_last_child();
+    }
+  }
 
   static JsonValue null() { return JsonValue{}; }
   // Deliberately NOT overloads of one `of`: `of(3)` would be ambiguous between
@@ -142,6 +198,27 @@ struct JsonValue {
     if (type != Type::String) throw std::runtime_error("json: expected a string");
     return string;
   }
+
+private:
+  bool has_children() const { return !array.empty() || !object.empty(); }
+  JsonValue* last_child() {
+    if (!array.empty()) return &array.back();
+    if (!object.empty()) return &object.back().second;
+    return nullptr;
+  }
+  void drop_last_child() {
+    if (!array.empty())
+      array.pop_back();
+    else
+      object.pop_back();
+  }
+  void copy_scalars(const JsonValue& other) {
+    type = other.type;
+    boolean = other.boolean;
+    integer = other.integer;
+    real = other.real;
+    string = other.string;
+  }
 };
 
 // -- writing ------------------------------------------------------------------
@@ -199,41 +276,61 @@ inline void json_write_double(std::string& out, double v) {
   out.append(buf, n > 0 ? static_cast<size_t>(n) : 0);
 }
 
-inline void json_write_to(std::string& out, const JsonValue& value) {
-  switch (value.type) {
-  case JsonValue::Type::Null:
-    out += "null";
-    return;
-  case JsonValue::Type::Bool:
-    out += value.boolean ? "true" : "false";
-    return;
-  case JsonValue::Type::Int:
-    out += std::to_string(value.integer);
-    return;
-  case JsonValue::Type::Double:
-    json_write_double(out, value.real);
-    return;
-  case JsonValue::Type::String:
-    json_write_string(out, value.string);
-    return;
-  case JsonValue::Type::Array:
-    out += '[';
-    for (size_t i = 0; i < value.array.size(); ++i) {
-      if (i != 0) out += ',';
-      json_write_to(out, value.array[i]);
+inline void json_write_to(std::string& out, const JsonValue& root) {
+  struct Open {
+    const JsonValue* value;
+    size_t next; // index of the next child
+  };
+  std::vector<Open> open;
+  const JsonValue* value = &root;
+  for (;;) {
+    switch (value->type) {
+    case JsonValue::Type::Null:
+      out += "null";
+      break;
+    case JsonValue::Type::Bool:
+      out += value->boolean ? "true" : "false";
+      break;
+    case JsonValue::Type::Int:
+      out += std::to_string(value->integer);
+      break;
+    case JsonValue::Type::Double:
+      json_write_double(out, value->real);
+      break;
+    case JsonValue::Type::String:
+      json_write_string(out, value->string);
+      break;
+    case JsonValue::Type::Array:
+      out += '[';
+      open.push_back({value, 0});
+      break;
+    case JsonValue::Type::Object:
+      out += '{';
+      open.push_back({value, 0});
+      break;
     }
-    out += ']';
-    return;
-  case JsonValue::Type::Object:
-    out += '{';
-    for (size_t i = 0; i < value.object.size(); ++i) {
-      if (i != 0) out += ',';
-      json_write_string(out, value.object[i].first);
-      out += ':';
-      json_write_to(out, value.object[i].second);
+    // Go on with the next child of the innermost container that has one left.
+    for (;;) {
+      if (open.empty()) return;
+      Open& top = open.back();
+      const bool is_array = top.value->is_array();
+      const size_t size = is_array ? top.value->array.size() : top.value->object.size();
+      if (top.next == size) {
+        out += is_array ? ']' : '}';
+        open.pop_back();
+        continue;
+      }
+      if (top.next != 0) out += ',';
+      if (is_array) {
+        value = &top.value->array[top.next++];
+      } else {
+        const auto& member = top.value->object[top.next++];
+        json_write_string(out, member.first);
+        out += ':';
+        value = &member.second;
+      }
+      break;
     }
-    out += '}';
-    return;
   }
 }
 
@@ -301,13 +398,58 @@ private:
     return true;
   }
 
+  // Containers are built in place, with the open ones on a stack: a document
+  // nests as deep as its author likes. An open container is always the last
+  // child of the one before it, so their addresses do not change.
   JsonValue parse_value() {
+    JsonValue root;
+    std::vector<JsonValue*> open;
+    JsonValue* slot = &root;
+    for (;;) {
+      skip_ws();
+      const char first = peek();
+      if (first == '{' || first == '[') {
+        ++pos_;
+        *slot = first == '{' ? JsonValue::empty_object() : JsonValue::empty_array();
+        skip_ws();
+        if (peek() != (first == '{' ? '}' : ']')) {
+          open.push_back(slot);
+          slot = next_child(*slot);
+          continue;
+        }
+        ++pos_;
+      } else {
+        *slot = parse_scalar(first);
+      }
+      for (;;) {
+        if (open.empty()) return root;
+        JsonValue& parent = *open.back();
+        skip_ws();
+        const char c = peek();
+        ++pos_;
+        if (c == ',') {
+          slot = next_child(parent);
+          break;
+        }
+        if (parent.is_object() && c != '}') fail("expected ',' or '}' in object");
+        if (parent.is_array() && c != ']') fail("expected ',' or ']' in array");
+        open.pop_back();
+      }
+    }
+  }
+
+  // Adds a child to a container, after reading its key if there is one.
+  JsonValue* next_child(JsonValue& parent) {
+    if (parent.is_array()) return &parent.array.emplace_back();
     skip_ws();
-    switch (peek()) {
-    case '{':
-      return parse_object();
-    case '[':
-      return parse_array();
+    std::string key = parse_string();
+    skip_ws();
+    expect(':');
+    return &parent.object.emplace_back(std::move(key), JsonValue()).second;
+  }
+
+  JsonValue parse_scalar(char first) {
+    switch (first) {
     case '"':
       return JsonValue::of_string(parse_string());
     case 't':
@@ -321,46 +463,6 @@ private:
       return JsonValue::null();
     default:
       return parse_number();
-    }
-  }
-
-  JsonValue parse_object() {
-    expect('{');
-    JsonValue node = JsonValue::empty_object();
-    skip_ws();
-    if (peek() == '}') {
-      ++pos_;
-      return node;
-    }
-    for (;;) {
-      skip_ws();
-      std::string key = parse_string();
-      skip_ws();
-      expect(':');
-      node.object.emplace_back(std::move(key), parse_value());
-      skip_ws();
-      const char c = peek();
-      ++pos_;
-      if (c == '}') return node;
-      if (c != ',') fail("expected ',' or '}' in object");
-    }
-  }
-
-  JsonValue parse_array() {
-    expect('[');
-    JsonValue node = JsonValue::empty_array();
-    skip_ws();
-    if (peek() == ']') {
-      ++pos_;
-      return node;
-    }
-    for (;;) {
-      node.array.push_back(parse_value());
-      skip_ws();
-      const char c = peek();
-      ++pos_;
-      if (c == ']') return node;
-      if (c != ',') fail("expected ',' or ']' in array");
     }
   }
 
