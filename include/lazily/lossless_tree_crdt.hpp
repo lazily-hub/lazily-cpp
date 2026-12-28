@@ -5,11 +5,14 @@
 #include <lazily/types.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <queue>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -330,7 +333,19 @@ public:
 
   std::string render() const {
     std::string result;
-    render_node(kTreeRoot, result);
+    // An explicit stack: a peer decides how deep elements nest.
+    std::vector<OpId> stack{kTreeRoot};
+    while (!stack.empty()) {
+      const OpId id = stack.back();
+      stack.pop_back();
+      auto it = nodes_.find(id);
+      if (it == nodes_.end() || it->second.tomb) continue;
+      if (it->second.is_leaf && it->second.text) {
+        result += it->second.text->text();
+        continue;
+      }
+      push_sorted_children(id, stack);
+    }
     return result;
   }
 
@@ -466,7 +481,7 @@ private:
   // Hash-indexed (OpId has std::hash — see crdt.hpp). Mirrors the TextCrdt
   // v0.6.x migration: drops per-node RB-tree allocation + O(log n) ops to O(1)
   // avg on every insert / lookup / iteration. Tree ordering is established
-  // explicitly by `render_node` / `find_right_sibling` (which sort children by
+  // explicitly by `render` / `find_right_sibling` (which sort children by
   // `TreeSortKey`), so map iteration order is not relied upon
   // (#lzcppunorderedmap).
   std::unordered_map<OpId, TreeNode> nodes_;
@@ -479,51 +494,84 @@ private:
 
   OpId next_id() { return {++counter_, peer_}; }
 
-  // Retry the buffer until a full pass applies nothing new. One pass can unblock
-  // ops earlier in the same pass (a parent delivered after its child), so the
-  // loop repeats rather than draining once.
+  // Apply every buffered op whose dependencies are present, in the order of
+  // repeated passes over the buffer. An op that has to wait is tried again only
+  // when what it waits for arrives, so an update that lists children before
+  // their parents does not cost one pass per level.
   void drain_buffered() {
-    for (;;) {
-      bool progressed = false;
-      std::vector<TreeOp> pending;
-      pending.swap(buffered_);
-      for (auto& op : pending) {
-        if (frontier_.contains(op.id)) continue;
-        if (dependencies_ready(op)) {
-          apply_op(op);
-          record(op); // observe into the frontier AND append to the log so this
-                      // replica can forward the op transitively (anti-entropy).
-          progressed = true;
-        } else {
-          buffered_.push_back(std::move(op));
-        }
+    using Turn = std::pair<size_t, size_t>; // a pass, and the op's index in it
+    std::vector<TreeOp> pending;
+    pending.swap(buffered_);
+    std::priority_queue<Turn, std::vector<Turn>, std::greater<Turn>> turns;
+    for (size_t i = 0; i < pending.size(); ++i)
+      turns.push({0, i});
+    std::unordered_map<OpId, std::vector<size_t>> waiting_for_node;
+    std::unordered_map<OpId, std::vector<size_t>> waiting_for_op;
+    std::vector<bool> held(pending.size(), false);
+    while (!turns.empty()) {
+      const auto [pass, index] = turns.top();
+      turns.pop();
+      TreeOp& op = pending[index];
+      held[index] = false;
+      if (frontier_.contains(op.id)) continue;
+      if (auto missing = missing_dependency(op)) {
+        held[index] = true;
+        (missing->is_node ? waiting_for_node : waiting_for_op)[missing->id].push_back(index);
+        continue;
       }
-      if (!progressed) break;
+      apply_op(op);
+      record(op); // observe into the frontier AND append to the log so this
+                  // replica can forward the op transitively (anti-entropy).
+      auto wake = [&, pass = pass, index = index](auto& waiting, const OpId& id) {
+        auto it = waiting.find(id);
+        if (it == waiting.end()) return;
+        for (size_t waiter : it->second)
+          turns.push({waiter > index ? pass : pass + 1, waiter});
+        waiting.erase(it);
+      };
+      wake(waiting_for_op, op.id);
+      if (auto* k = std::get_if<TreeOpCreateNode>(&op.kind)) wake(waiting_for_node, k->id);
+      if (auto* k = std::get_if<TreeOpSplitLeaf>(&op.kind)) wake(waiting_for_node, k->new_id);
+    }
+    for (size_t i = 0; i < pending.size(); ++i) {
+      if (held[i] && !frontier_.contains(pending[i].id)) buffered_.push_back(std::move(pending[i]));
     }
   }
 
-  // What an op needs present before `apply_op` can do anything but drop it.
-  // Split and merge reseed a leaf's text destructively, so per-leaf text ops form
-  // a causal chain: each carries the prior text-op id (`prev`) and waits for it.
-  bool dependencies_ready(const TreeOp& op) const {
-    if (auto* k = std::get_if<TreeOpCreateNode>(&op.kind)) {
-      return nodes_.count(k->parent) > 0;
-    }
-    if (auto* k = std::get_if<TreeOpTombstone>(&op.kind)) {
-      return nodes_.count(k->node) > 0;
-    }
-    if (auto* k = std::get_if<TreeOpReorder>(&op.kind)) {
-      return nodes_.count(k->node) > 0;
-    }
+  struct Dependency {
+    bool is_node; // a node, or else an op
+    OpId id;
+  };
+
+  // The first thing an op needs present before `apply_op` can do anything but
+  // drop it. Split and merge reseed a leaf's text destructively, so per-leaf text
+  // ops form a causal chain: each carries the prior text-op id (`prev`) and waits
+  // for it.
+  std::optional<Dependency> missing_dependency(const TreeOp& op) const {
+    auto node = [this](const OpId& id) -> std::optional<Dependency> {
+      if (nodes_.count(id)) return std::nullopt;
+      return Dependency{true, id};
+    };
+    auto prev = [this](const OpId& id) -> std::optional<Dependency> {
+      if (frontier_.contains(id)) return std::nullopt;
+      return Dependency{false, id};
+    };
+    if (auto* k = std::get_if<TreeOpCreateNode>(&op.kind)) return node(k->parent);
+    if (auto* k = std::get_if<TreeOpTombstone>(&op.kind)) return node(k->node);
+    if (auto* k = std::get_if<TreeOpReorder>(&op.kind)) return node(k->node);
     if (auto* k = std::get_if<TreeOpLeafEdit>(&op.kind)) {
-      return nodes_.count(k->node) > 0 && frontier_.contains(k->prev);
+      if (auto missing = node(k->node)) return missing;
+      return prev(k->prev);
     }
     if (auto* k = std::get_if<TreeOpSplitLeaf>(&op.kind)) {
-      return nodes_.count(k->node) > 0 && frontier_.contains(k->prev);
+      if (auto missing = node(k->node)) return missing;
+      return prev(k->prev);
     }
     auto& k = std::get<TreeOpMergeLeaves>(op.kind);
-    return nodes_.count(k.left) > 0 && nodes_.count(k.right) > 0 &&
-           frontier_.contains(k.prev_left) && frontier_.contains(k.prev_right);
+    if (auto missing = node(k.left)) return missing;
+    if (auto missing = node(k.right)) return missing;
+    if (auto missing = prev(k.prev_left)) return missing;
+    return prev(k.prev_right);
   }
 
   const TreeSortKey* find_right_sibling(const OpId& parent, const OpId* after) const {
@@ -547,27 +595,21 @@ private:
     return char_count;
   }
 
-  void render_node(const OpId& id, std::string& out) const {
-    auto it = nodes_.find(id);
-    if (it == nodes_.end() || it->second.tomb) return;
-    if (it->second.is_leaf && it->second.text) {
-      out += it->second.text->text();
-      return;
-    }
+  // Pushes the live children of `id`, the last one first, so that the first one
+  // comes off the stack first.
+  void push_sorted_children(const OpId& id, std::vector<OpId>& stack) const {
     auto cit = children_.find(id);
-    if (cit != children_.end()) {
-      std::vector<std::pair<TreeSortKey, OpId>> sorted_children;
-      for (auto& c : cit->second) {
-        auto nit = nodes_.find(c);
-        if (nit == nodes_.end() || nit->second.tomb) continue;
-        sorted_children.push_back({nit->second.sort, c});
-      }
-      std::sort(sorted_children.begin(), sorted_children.end(),
-                [](const auto& a, const auto& b) { return a.first < b.first; });
-      for (auto& [_, c] : sorted_children) {
-        render_node(c, out);
-      }
+    if (cit == children_.end()) return;
+    std::vector<std::pair<TreeSortKey, OpId>> sorted_children;
+    for (auto& c : cit->second) {
+      auto nit = nodes_.find(c);
+      if (nit == nodes_.end() || nit->second.tomb) continue;
+      sorted_children.push_back({nit->second.sort, c});
     }
+    std::sort(sorted_children.begin(), sorted_children.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (auto it = sorted_children.rbegin(); it != sorted_children.rend(); ++it)
+      stack.push_back(it->second);
   }
 
   void apply_op(const TreeOp& op) {
