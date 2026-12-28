@@ -88,6 +88,7 @@ endfunction()
 
 lazily_add_sanitized_test(computed_consistency)
 lazily_add_sanitized_test(effect_throws)
+lazily_add_sanitized_test(scope_throws)
 lazily_add_sanitized_test(text_depth)
 lazily_add_sanitized_test(codec_depth)
 lazily_add_sanitized_test(lossless_tree_depth)

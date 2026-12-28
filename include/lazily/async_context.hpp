@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <exception>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -131,7 +132,9 @@ struct AsyncEffectHandle {
 
   void dispose() {
     disposed.store(true);
-    if (cleanup_fn) cleanup_fn();
+    // Taken first, so that it runs once however often the effect is disposed.
+    auto cleanup = std::move(cleanup_fn);
+    if (cleanup) cleanup();
   }
 };
 
@@ -203,12 +206,22 @@ public:
     return handle;
   }
 
+  // Disposes every effect. A cleanup that throws does not stop this; the first
+  // exception leaves when all effects are disposed. In the destructor, which is
+  // `noexcept`, it terminates the program.
   void dispose() {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& eff : effects_) {
-      eff->value.dispose();
+    std::vector<EffectHandlePtr> effects;
+    effects.swap(effects_);
+    std::exception_ptr first;
+    for (auto& eff : effects) {
+      try {
+        eff->value.dispose();
+      } catch (...) {
+        if (!first) first = std::current_exception();
+      }
     }
-    effects_.clear();
+    if (first) std::rethrow_exception(first);
   }
 
   Context& context() { return ctx_; }

@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -2118,6 +2119,11 @@ public:
   /// Tear down this scope's nodes now. Idempotent: ending twice, or ending a
   /// disarmed or moved-from scope, disposes nothing. The destructor calls this,
   /// so an explicit call is only needed to end a scope before its block does.
+  ///
+  /// A cleanup that throws does not stop the teardown. Its exception leaves
+  /// `end()` when all nodes are gone; of several, the first. The destructor and
+  /// the move assignment are `noexcept`, so there it terminates the program:
+  /// call `end()` when a cleanup can throw.
   void end() {
     if (owned_.empty()) return;
     std::vector<Owned> owned;
@@ -2128,19 +2134,25 @@ public:
     // cleanup callback — which is exactly what the corpus pins as
     // `cleanup_order`, and it is why disposing forward would still leave every
     // edge and readability assertion in the corpus green.
+    std::exception_ptr first;
     for (auto it = owned.rbegin(); it != owned.rend(); ++it) {
-      switch (it->kind) {
-      case OwnedKind::Source:
-        ctx_->dispose_cell(Source<unsigned char>(it->id, it->generation));
-        break;
-      case OwnedKind::Computed:
-        ctx_->dispose_slot(Computed<unsigned char>(it->id, it->generation));
-        break;
-      case OwnedKind::Effect:
-        ctx_->dispose_effect(Effect(it->id, it->generation));
-        break;
+      try {
+        switch (it->kind) {
+        case OwnedKind::Source:
+          ctx_->dispose_cell(Source<unsigned char>(it->id, it->generation));
+          break;
+        case OwnedKind::Computed:
+          ctx_->dispose_slot(Computed<unsigned char>(it->id, it->generation));
+          break;
+        case OwnedKind::Effect:
+          ctx_->dispose_effect(Effect(it->id, it->generation));
+          break;
+        }
+      } catch (...) {
+        if (!first) first = std::current_exception();
       }
     }
+    if (first) std::rethrow_exception(first);
   }
 
 private:

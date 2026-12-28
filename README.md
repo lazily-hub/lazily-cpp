@@ -288,6 +288,11 @@ the enclosing block closes, or `disarm()` to cancel teardown entirely, which
 leaves the nodes untouched and individually disposable under plain context
 ownership.
 
+`end()` disposes every member even when a cleanup throws, and then throws the
+first exception. A destructor cannot throw, so the same exception terminates the
+program when the enclosing block closes the scope: call `end()` when a cleanup
+can throw.
+
 Scoping bounds *teardown*, not visibility: a scope's nodes read parent-owned and
 sibling-scope-owned nodes freely, and nodes outside a scope may read into it.
 Ending a scope therefore carries the same hazard as disposing its members one at
