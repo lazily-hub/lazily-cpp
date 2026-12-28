@@ -1831,7 +1831,7 @@ public:
     return ctx_->get(h);
   }
   template <typename T> T get(const Computed<T>& h) const {
-    track(h.id());
+    track_refreshed(h.id());
     return ctx_->get(h);
   }
   template <typename T, typename M> std::shared_ptr<T> get_rc(const Source<T, M>& h) const {
@@ -1839,7 +1839,7 @@ public:
     return ctx_->get_rc(h);
   }
   template <typename T> std::shared_ptr<T> get_rc(const Computed<T>& h) const {
-    track(h.id());
+    track_refreshed(h.id());
     return ctx_->get_rc(h);
   }
   template <typename T, typename M> std::optional<T> peek_cell(const Source<T, M>& h) const {
@@ -1894,6 +1894,21 @@ private:
   void track(SlotId dep) const {
     if (ctx_->node_generation(node_) != gen_) return;
     ctx_->register_dependency(dep, node_);
+  }
+
+  /// Refresh the computed `dep`, then track it. The other way round, the refresh
+  /// would report its change to `node_` too, which is about to read the new
+  /// value, and an effect would run a second time for the same write.
+  void track_refreshed(SlotId dep) const {
+    if (!ctx_->is_clean(dep)) {
+      try {
+        (void)ctx_->refresh_slot(dep);
+      } catch (...) {
+        track(dep); // a reader of a computed that threw stays subscribed
+        throw;
+      }
+    }
+    track(dep);
   }
 
   ContextType* ctx_;
